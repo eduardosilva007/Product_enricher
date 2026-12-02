@@ -64,19 +64,23 @@ class CentralCacheProjectionTests(unittest.TestCase):
             self.assertEqual(after.iloc[0]["Revisão B.I"], "OK")
             self.assertEqual(after.iloc[0]["FAMILY"], "DRILLERS")
             self.assertEqual(after.iloc[1]["FAMILY"], "ENGINE")
-            self.assertTrue(set(core.BASELINE_PUBLIC_COLUMNS).issubset(after.columns))
+            self.assertEqual(list(after.columns), core.BASELINE_PUBLIC_COLUMNS)
             classified = after.loc[(after["Marca"] == "BRAND")
                                    & (after["Modelo"] == "M000")].iloc[0]
             self.assertEqual(classified["O que é (Tipo)"], "DRILL")
-            # Operational fields live in Final; nothing is auto-approved.
-            self.assertEqual(classified["Review Required"], "SIM")
-            self.assertEqual(classified["Auto Eligible"], "NÃO")
+            # Final has only the 11 public columns; nothing is auto-approved.
             self.assertEqual(classified["Revisão"], "PROVÁVEL")
+            self.assertEqual(classified["Próxima Ação"], "DOUBLE_CHECK")
             self.assertTrue(pd.isna(classified["Revisão B.I"]))
             pending = after.loc[(after["Marca"] == "BRAND")
                                 & (after["Modelo"] == "M047")].iloc[0]
-            self.assertEqual(pending["Status Classificação"], "PENDENTE_CLASSIFICACAO")
-            self.assertEqual(pending["Raw State"], "RAW_OK")
+            # Search ran but no source describes the SKU: said explicitly.
+            self.assertEqual(pending["Próxima Ação"], "REVISAR_MANUAL_SEM_EVIDENCIA")
+            self.assertEqual(result["yield"], {
+                "classified": 24, "review_unresolved": 0,
+                "no_target_evidence": 25, "other_without_output": 0,
+                "protected_unchanged": 1})
+            self.assertEqual(pending["Status"], "Script")
             self.assertEqual(pending["Revisão"], "REVISAR")
             self.assertTrue(pd.isna(pending["Category General"]))
             self.assertTrue(pd.isna(pending["Revisão B.I"]))
@@ -132,13 +136,15 @@ class CentralCacheProjectionTests(unittest.TestCase):
             self.assertTrue(pd.isna(after.iloc[2]["FAMILY"]))
             self.assertEqual(after.iloc[0]["Revisão B.I"], "OK")
             self.assertEqual(after.iloc[1]["FAMILY"], "ENGINE")
-            self.assertEqual(after.iloc[2]["Review Required"], "SIM")
+            self.assertEqual(list(after.columns), core.BASELINE_PUBLIC_COLUMNS)
+            self.assertEqual(after.iloc[2]["Próxima Ação"], "REVISAR_EVIDENCIA_CACHE")
             self.assertEqual(after.iloc[2]["Revisão"], "REVISAR")
 
 
-    def test_stage_preserves_all_final_columns_and_leaves_master_untouched(self):
-        """Final-only architecture: Final is never collapsed to the 11 public
-        columns (operational/audit fields are kept) and Consolidado is unchanged."""
+    def test_stage_narrows_final_to_11_public_columns_and_leaves_master_untouched(self):
+        """Final-only architecture: Base Final carries EXACTLY the 11 public
+        columns (operational fields never become Final columns), human values
+        survive and Consolidado is unchanged."""
         with tempfile.TemporaryDirectory() as tmp:
             originals, staged = self.make_baselines(tmp)
             pairs = {"fixtec|fcd12l06ul": ("FIXTEC", "FCD12L06UL")}
@@ -148,11 +154,59 @@ class CentralCacheProjectionTests(unittest.TestCase):
                 SimpleNamespace(version="v", hash="h"))
             before_final, _ = core._read_business_sheet(Path(originals["final"]["path"]))
             after_final, _ = core._read_business_sheet(staged["final"])
-            self.assertTrue(set(before_final.columns).issubset(after_final.columns))
-            self.assertTrue(set(core.BASELINE_PUBLIC_COLUMNS).issubset(after_final.columns))
-            for column in ("Raw State", "Review Required", "Status Classificação"):
-                self.assertIn(column, after_final.columns)
+            self.assertEqual(list(after_final.columns), core.BASELINE_PUBLIC_COLUMNS)
+            for column in ("Raw State", "Review Required", "Status Classificação",
+                           "Reason Code", "Rules Hash", "Pipeline Version"):
+                self.assertNotIn(column, after_final.columns)
+            self.assertGreaterEqual(len(after_final), len(before_final))
             self.assertEqual(after_final.iloc[0]["Revisão B.I"], "OK")
+            self.assertEqual(core.file_hash(staged["master"]),
+                             core.file_hash(Path(originals["master"]["path"])))
+
+    def test_legacy_29_column_final_is_narrowed_without_touching_human_or_unrelated_rows(self):
+        """The real Final may already carry 18 operational columns (earlier
+        promotions). Promotion must return it to the 11 public columns while
+        B.I=OK rows and unrelated rows keep every public value."""
+        from openpyxl import load_workbook
+        extra = ["Fonte URL", "Título Referência", "Fonte Referência URL",
+                 "Título Referência Identity", "Status Processamento",
+                 "Status Coleta", "Status Classificação", "Raw State",
+                 "Collection State", "Resolution State", "Classification Identity",
+                 "Review Required", "Auto Eligible", "Motivo", "Reason Code",
+                 "Rules Version", "Rules Hash", "Pipeline Version"]
+        with tempfile.TemporaryDirectory() as tmp:
+            originals, staged = self.make_baselines(tmp)
+            for name in ("master", "final"):
+                book = load_workbook(originals[name]["path"])
+                sheet = book.active
+                if name == "final":
+                    base = sheet.max_column
+                    for i, col in enumerate(extra, start=1):
+                        sheet.cell(1, base + i, col)
+                        for r in range(2, sheet.max_row + 1):
+                            sheet.cell(r, base + i, f"{col}-{r}")
+                book.save(originals[name]["path"])
+                book.close()
+                shutil.copy2(originals[name]["path"], staged[name])
+            before, _ = core._read_business_sheet(Path(originals["final"]["path"]))
+            self.assertTrue(set(extra).issubset(before.columns))
+            self.assertGreater(len(before.columns), len(core.BASELINE_PUBLIC_COLUMNS))
+            pairs = {"fixtec|fcd12l06ul": ("FIXTEC", "FCD12L06UL")}
+            raw = [("FIXTEC", "FCD12L06UL", {"results": []})]
+            result = core._night_stage_output_only_canonical(
+                originals, staged, pairs, raw, [],
+                SimpleNamespace(version="v", hash="h"))
+            after, _ = core._read_business_sheet(staged["final"])
+            self.assertEqual(list(after.columns), core.BASELINE_PUBLIC_COLUMNS)
+            self.assertEqual(result["final_columns"], 11)
+            self.assertEqual(len(after), len(before))
+            for pos in (0, 1):  # B.I=OK row and unrelated row: public values identical
+                for col in [c for c in core.BASELINE_PUBLIC_COLUMNS if c in before.columns]:
+                    self.assertEqual(
+                        str(before.iloc[pos][col]) if not pd.isna(before.iloc[pos][col]) else "",
+                        str(after.iloc[pos][col]) if not pd.isna(after.iloc[pos][col]) else "",
+                        f"row {pos} col {col}")
+            self.assertEqual(after.iloc[0]["Revisão B.I"], "OK")
             self.assertEqual(core.file_hash(staged["master"]),
                              core.file_hash(Path(originals["master"]["path"])))
 

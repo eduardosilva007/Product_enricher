@@ -29,9 +29,14 @@ class FinalOnlyPersistenceContract(unittest.TestCase):
         self.assertIn('for name in ("final",):', stage)
         self.assertNotIn('for name in ("master", "final"):', stage)
 
-    def test_no_destructive_final_schema_collapse(self):
+    def test_final_is_narrowed_to_11_public_columns_after_integrity_checks(self):
         stage = body("_night_stage_output_only_canonical")
-        self.assertNotIn("_stage_only_business_columns_in_final(staged[name])", stage)
+        self.assertIn("_stage_only_business_columns_in_final(staged[name])", stage)
+        self.assertIn("CENTRALIZE_FINAL_11_COLUMN_VERIFICATION_FAILED", stage)
+        self.assertIn("CENTRALIZE_FINAL_PUBLIC_VALUES_CHANGED_BY_NARROWING", stage)
+        # narrowing must run AFTER the protected-row checks on full contents
+        self.assertLess(stage.index("CENTRALIZE_PROTECTED_CHANGED"),
+                        stage.index("_stage_only_business_columns_in_final(staged[name])"))
         self.assertIn("final_columns", stage)
         self.assertIn("_write_final_sku_index_to_stage", stage)
 

@@ -6158,11 +6158,91 @@ class ClefFunnelClassifier:
         ranked = sorted(zip(labels, scores), key=lambda kv: (-kv[1], kv[0]))
         return [x[0] for x in ranked[:top_k]], {x[0]: float(x[1]) for x in ranked}
 
+    def _local_hints_setup(self) -> None:
+        """Dicas locais opcionais (TF-IDF do Gold + GLiNER). Falha => sem dica."""
+        if getattr(self, "_lh_ready", False):
+            return
+        self._lh_ready = True
+        self._lh_prior = None
+        self._lh_gliner = None
+        self._lh_k = 3
+        self._lh_status: Dict[str, str] = {}
+        lcfg = self.cfg.get("local_hints", {}) or {}
+        if not bool(lcfg.get("enabled", False)):
+            return
+        self._lh_k = max(1, int(lcfg.get("top_k_pairs", 3) or 3))
+        try:
+            import local_hints as _lh
+        except Exception as exc:  # modulo ausente nao pode derrubar a classificacao
+            self._lh_status["module"] = f"{type(exc).__name__}: {exc}"
+            return
+        if bool(lcfg.get("tfidf_enabled", True)) and safe(lcfg.get("gold_path")):
+            prior = _lh.GoldPrior(
+                safe(lcfg.get("gold_path")), self.rules.valid_pairs,
+                cache_dir=safe(lcfg.get("cache_dir")) or ".cache/local_hints",
+                min_pair_support=int(lcfg.get("min_pair_support", 2) or 2),
+            )
+            self._lh_status["tfidf"] = "ok" if prior.available else prior.reason
+            self._lh_prior = prior if prior.available else None
+        gliner_path = safe(lcfg.get("gliner_model")) or safe(os.getenv("GLINER_MODEL_PATH"))
+        if bool(lcfg.get("gliner_enabled", True)) and gliner_path:
+            self._lh_gliner = _lh.GlinerTypeHints(
+                gliner_path,
+                threshold=float(lcfg.get("gliner_threshold", 0.45) or 0.45),
+            )
+
+    @staticmethod
+    def _hints_text(hints: Dict[str, Any]) -> str:
+        parts = []
+        if hints.get("pairs"):
+            parts.append("tfidf=" + " || ".join(hints["pairs"]))
+        if hints.get("phrases"):
+            parts.append("gliner=" + " | ".join(hints["phrases"]))
+        return " ;; ".join(parts)
+
+    def _types_for_pair_label(self, label: str) -> List[str]:
+        index = getattr(self, "_lh_pair_types", None)
+        if index is None:
+            index = {}
+            for typ in self.rules.types:
+                for pair in _taxonomy_pairs_for_type(self.rules, typ):
+                    index.setdefault(_pair_label(pair), []).append(typ)
+            self._lh_pair_types = index
+        return list(index.get(label, []))
+
+    def _local_hints(self, brand: str, model: str, evidence: str) -> Dict[str, Any]:
+        self._local_hints_setup()
+        out: Dict[str, Any] = {"pairs": [], "types": [], "phrases": []}
+        if self._lh_prior is not None:
+            for raw, _score in self._lh_prior.top_pairs(brand, model, self._lh_k):
+                cat, fam = _split_pair_label(raw)
+                label = _pair_label((cat, fam))
+                if (cat, fam) in self.rules.valid_pairs and label in self.taxonomy_profiles:
+                    out["pairs"].append(label)
+                    for typ in self._types_for_pair_label(label):
+                        if typ not in out["types"]:
+                            out["types"].append(typ)
+        if self._lh_gliner is not None:
+            out["phrases"] = self._lh_gliner.extract(evidence)
+        if not getattr(self, "_lh_logged", False):
+            self._lh_logged = True
+            LOG.info(
+                "LOCAL HINTS | tfidf=%s | gliner=%s | top_k_pairs=%d",
+                (getattr(self, "_lh_status", {}).get("tfidf") or ("desligado" if self._lh_prior is None else "ok")),
+                ("ok" if (self._lh_gliner is not None and getattr(self._lh_gliner, "available", True))
+                 else ("desligado" if self._lh_gliner is None else f"INDISPONIVEL: {getattr(self._lh_gliner, 'reason', '')}")),
+                self._lh_k,
+            )
+        return out
+
     def _semantic_candidates(self, brand: str, model: str, s1: Stage1Result) -> Dict[str, Any]:
         self._ensure_models()
         started = time.monotonic()
         rerank_before = self.rerank_seconds
         evidence, refs = self._evidence_text(brand, model, s1)
+        hints = self._local_hints(brand, model, evidence)
+        if hints["phrases"]:
+            evidence = evidence + "\nEXTRACTED PRODUCT TYPE PHRASES: " + "; ".join(hints["phrases"])
 
         query_embedding = self._query_embedding(evidence)
         type_lex = self._lexical_type_scores(evidence, s1)
@@ -6192,6 +6272,9 @@ class ClefFunnelClassifier:
         for typ in deterministic_keep:
             if typ not in type_top:
                 type_top.append(typ)
+        for typ in hints["types"]:
+            if typ in self.rules.types and typ not in type_top:
+                type_top.append(typ)
 
         # TAXONOMIA: concentra o cross-encoder onde ele mais agrega — separar FAMILYs
         # vizinhas. Pool pequeno, contexto curto e apenas um reranking por produto.
@@ -6217,7 +6300,7 @@ class ClefFunnelClassifier:
             deterministic_pairs.extend(
                 _pair_label(pair) for pair in _taxonomy_pairs_for_type(self.rules, typ)
             )
-        for label in deterministic_pairs:
+        for label in deterministic_pairs + list(hints["pairs"]):
             if label in self.taxonomy_profiles and label not in tax_top:
                 tax_top.append(label)
 
@@ -6236,6 +6319,7 @@ class ClefFunnelClassifier:
             "rerank_seconds": rerank_elapsed,
             "type_pool_size": len(type_pool),
             "taxonomy_pool_size": len(tax_pool),
+            "local_hints": {"pairs": hints["pairs"], "types": hints["types"], "phrases": hints["phrases"]},
         }
 
     @staticmethod
@@ -6480,6 +6564,7 @@ class ClefFunnelClassifier:
             "rate_limit_headers": {},
             "semantic_type_candidates": type_candidates,
             "semantic_taxonomy_candidates": tax_candidates,
+            "local_hints_text": self._hints_text(sem.get("local_hints", {}) or {}),
             "semantic_type_rerank_scores": sem["type_rerank_scores"],
             "semantic_taxonomy_rerank_scores": sem["taxonomy_rerank_scores"],
             "semantic_seconds": float(sem.get("semantic_seconds", 0.0) or 0.0),
@@ -6718,6 +6803,7 @@ class ClefFunnelClassifier:
             "clef_taxonomy_margin": joint_ans["margin"],
             "semantic_type_candidates": initial_usage.get("semantic_type_candidates", []) or [],
             "semantic_taxonomy_candidates": initial_usage.get("semantic_taxonomy_candidates", []) or [],
+            "local_hints_text": initial_usage.get("local_hints_text", ""),
             "semantic_seconds": 0.0,
             "rerank_seconds": 0.0,
         }
@@ -7247,6 +7333,7 @@ def finalize_product(
             "Clef Total Tokens": int(usage.get("total_tokens", 0) or 0),
             "Semantic Type Candidates": " | ".join(usage.get("semantic_type_candidates", []) or []),
             "Semantic Taxonomy Candidates": " || ".join(usage.get("semantic_taxonomy_candidates", []) or []),
+            "Local Hints": safe(usage.get("local_hints_text")),
             "Clef Type Probability": _unit_score(usage.get("clef_type_probability")),
             "Clef Type Confidence": _unit_score(usage.get("clef_type_confidence")),
             "Clef Type Top2": safe(usage.get("clef_type_top2")),
@@ -7506,6 +7593,7 @@ BASELINE_MASTER_FIELDS = [
     "Clef Model",
     "Semantic Type Candidates",
     "Semantic Taxonomy Candidates",
+    "Local Hints",
     "Clef Type Probability",
     "Clef Type Confidence",
     "Clef Type Top2",
@@ -14325,6 +14413,11 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
                 headers[field] = col
         counts = {"new": 0, "updated_pending": 0,
                   "existing_accepted_unchanged": 0}
+        # Honest yield: "PASS/COMPLETE" only says the pipeline ran; this says
+        # how many SKUs actually ended up classified and why the rest did not.
+        tally = {"classified": 0, "review_unresolved": 0,
+                 "no_target_evidence": 0, "other_without_output": 0,
+                 "protected_unchanged": 0}
         for key, pair in pairs.items():
             pair = tuple(map(safe, pair))
             matches = exact.get(pair, [])
@@ -14334,6 +14427,7 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
                 if (_row_bi_locked(row, before) or _baseline_row_accepted(row, before)
                         or (status_col and _is_manual_status(row.get(status_col)))):
                     counts["existing_accepted_unchanged"] += 1
+                    tally["protected_unchanged"] += 1
                     continue
                 counts["updated_pending"] += 1
             else:
@@ -14375,6 +14469,20 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
                     "Motivo": "Pesquisa executada sem evidência utilizável; sem aprovação.",
                     "Reason Code": "NIGHTLY_NO_USABLE_RAW",
                 })
+            curated_found = [x for x in (coll.get("curated_results") or [])
+                             if isinstance(x, dict)]
+            no_evidence = rec is None and (
+                key not in cache
+                or (not curated_found and safe(coll.get("state")) in {
+                    "NO_TARGET_EVIDENCE", "LOW_TARGET_EVIDENCE"}))
+            if no_evidence:
+                # The search ran but no source describes the target SKU. Nothing
+                # was inferred; say so, instead of looking like a classification
+                # that merely failed. (Vocabulary already used by the baseline.)
+                updates["Próxima Ação"] = "REVISAR_MANUAL_SEM_EVIDENCIA"
+                tally["no_target_evidence"] += 1
+            elif rec is None:
+                tally["other_without_output"] += 1
             if rec is None or key not in cache:
                 updates.update({"O que é (Tipo)": None, "Alimentação": "UNKNOWN",
                                 "Category General": None, "FAMILY": None,
@@ -14386,6 +14494,8 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
                         if value is None or isinstance(value, (str, int, float, bool)):
                             updates[col] = value
                 state = safe(rec.get("Resolution State")).upper()
+                tally["classified" if state in {"RESOLVED", "CLASSIFIED_CLEF"}
+                      else "review_unresolved"] += 1
                 updates["Status Processamento"] = (
                     "PROCESSADO" if state in {"RESOLVED", "CLASSIFIED_CLEF"}
                     else "PENDENTE")
@@ -14407,6 +14517,7 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
                         _excel_export_safe_value(val) if isinstance(val, str) else val)
             if not matches:
                 sheet.cell(pos, headers["Revisão B.I"], None)
+        result["yield"] = dict(tally)
         book.save(staged[name])
         book.close()
         after, _ = _read_business_sheet(staged[name])
@@ -14427,16 +14538,121 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
                             f"CENTRALIZE_PROTECTED_CHANGED:{name}:{pos+2}:{field}"
                         )
         if name == "final":
-            # Preserve every pre-existing column and all audited operational
-            # fields in Final; never destructively collapse it to 11 columns.
+            # Base Final carries ONLY the 11 public business columns. All
+            # protected-row / row-order checks above ran on the full staged
+            # contents; operational evidence stays in the cache, classification
+            # DB and campaign reports, never as extra Final columns.
             final_frame, _ = _read_business_sheet(staged[name])
             if not set(BASELINE_PUBLIC_COLUMNS).issubset(set(final_frame.columns)):
                 raise RuntimeError("CENTRALIZE_FINAL_PUBLIC_SCHEMA_INVALID")
+            public_before = after.loc[:, BASELINE_PUBLIC_COLUMNS].fillna("").astype(str)
+            _stage_only_business_columns_in_final(staged[name])
+            final_frame, _ = _read_business_sheet(staged[name])
+            if not final_frame.fillna("").astype(str).reset_index(drop=True).equals(
+                    public_before.reset_index(drop=True)):
+                raise RuntimeError("CENTRALIZE_FINAL_PUBLIC_VALUES_CHANGED_BY_NARROWING")
+            if list(final_frame.columns) != BASELINE_PUBLIC_COLUMNS:
+                raise RuntimeError("CENTRALIZE_FINAL_11_COLUMN_VERIFICATION_FAILED")
+            if len(final_frame) != len(after):
+                raise RuntimeError("CENTRALIZE_FINAL_ROWS_CHANGED_BY_SCHEMA_NARROWING")
             result["final_columns"] = len(final_frame.columns)
             result["sku_lookup_index"] = _write_final_sku_index_to_stage(
                 staged[name])
         result[name] = counts
     return result
+
+
+# ---------------------------------------------------------------------------
+# Caixa de itens fora da taxonomia
+# ---------------------------------------------------------------------------
+OUT_OF_TAXONOMY_FILE = "Caixa_Fora_Taxonomia.xlsx"
+_OUT_OF_TAXONOMY_COLUMNS = [
+    "Marca", "Modelo", "Tipo JEV", "Par taxonomia JEV", "Segunda opção (tipo)",
+    "Prob. da escolha", "Candidatos de tipo oferecidos", "Título Real",
+    "Fonte URL", "Identidade", "Campanha", "Atualizado em",
+]
+
+
+def _out_of_taxonomy_rows(records: List[Dict[str, Any]], campaign: str) -> List[Dict[str, Any]]:
+    """SKUs com evidencia em que a JEV disse OTHER/INSUFFICIENT para o TIPO.
+
+    O fechamento e escolha fechada: quando nenhum tipo canonico serve, o item
+    fica sem tipo. Esta lista mostra o que e o item (titulo da fonte), a segunda
+    opcao da JEV e os candidatos oferecidos, para criar tipos novos UMA vez e
+    reclassificar, em vez de revisar SKU por SKU.
+    """
+    rows: List[Dict[str, Any]] = []
+    stamp = now_iso()
+    for rec in records:
+        if safe(rec.get("Resolution State")).upper() != "REVIEW_CACHE_EVIDENCE":
+            continue
+        motivo = safe(rec.get("Motivo"))
+        m = re.search(r"type=([^;|]+)", motivo)
+        jev_type = safe(m.group(1)).upper() if m else ""
+        if jev_type not in {"OTHER", "INSUFFICIENT"}:
+            continue
+        t = re.search(r"taxonomy=(.*?)(?:\s\|\s(?:Clef|CLEF)|$)", motivo)
+        pair = safe(t.group(1)) if t else ""
+        rows.append({
+            "Marca": safe(rec.get("Marca")), "Modelo": safe(rec.get("Modelo")),
+            "Tipo JEV": jev_type, "Par taxonomia JEV": pair,
+            "Segunda opção (tipo)": safe(rec.get("Clef Type Top2")),
+            "Prob. da escolha": safe(rec.get("Clef Type Probability")),
+            "Candidatos de tipo oferecidos": safe(rec.get("Semantic Type Candidates")),
+            "Título Real": safe(rec.get("Título Real")),
+            "Fonte URL": safe(rec.get("Fonte URL")),
+            "Identidade": safe(rec.get("Classification Identity")),
+            "Campanha": campaign, "Atualizado em": stamp,
+        })
+    return rows
+
+
+def update_out_of_taxonomy_inbox(path: Path, records: List[Dict[str, Any]],
+                                 campaign: str) -> Dict[str, Any]:
+    """Acumula a caixa em UM arquivo (deduplicado por Marca+Modelo, o mais novo
+    vence). Nunca sobrescreve um arquivo existente que nao consiga ler."""
+    import pandas as pd
+
+    path = Path(path)
+    new_rows = _out_of_taxonomy_rows(records, campaign)
+    merged: Dict[str, Dict[str, Any]] = {}
+    if path.is_file():
+        try:
+            old = pd.read_excel(path, sheet_name="Itens", dtype=object, keep_default_na=False)
+        except Exception as exc:
+            raise RuntimeError("OUT_OF_TAXONOMY_INBOX_UNREADABLE: " + safe(exc)) from exc
+        for rec in old.to_dict(orient="records"):
+            merged[business_key(safe(rec.get("Marca")), safe(rec.get("Modelo")))] = rec
+    for rec in new_rows:
+        merged[business_key(rec["Marca"], rec["Modelo"])] = rec
+    items = pd.DataFrame(list(merged.values()), columns=_OUT_OF_TAXONOMY_COLUMNS)
+    if not items.empty:
+        items = items.sort_values(["Marca", "Título Real", "Modelo"], kind="stable")
+    brands = []
+    for brand, grp in items.groupby("Marca", sort=False):
+        brands.append({
+            "Marca": brand, "Itens": len(grp),
+            "Tipo JEV": " / ".join(sorted(set(safe(x) for x in grp["Tipo JEV"]))),
+            "Segunda opção mais comum": safe(grp["Segunda opção (tipo)"].replace("", pd.NA).dropna().mode().iloc[0])
+            if not grp["Segunda opção (tipo)"].replace("", pd.NA).dropna().empty else "",
+            "Exemplo de título": safe(grp["Título Real"].iloc[0]),
+        })
+    summary = pd.DataFrame(brands, columns=["Marca", "Itens", "Tipo JEV",
+                                            "Segunda opção mais comum", "Exemplo de título"])
+    if not summary.empty:
+        summary = summary.sort_values(["Itens", "Marca"], ascending=[False, True], kind="stable")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + f".tmp_{os.getpid()}" + path.suffix)
+    try:
+        with pd.ExcelWriter(tmp, engine="openpyxl") as writer:
+            _excel_export_safe_frame(items).to_excel(writer, sheet_name="Itens", index=False)
+            _excel_export_safe_frame(summary).to_excel(writer, sheet_name="Resumo por marca", index=False)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return {"file": str(path), "added_or_updated": len(new_rows), "total": len(items)}
+
 
 
 def overnight_promote_campaign(campaign_dir: Path, cfg: Dict[str, Any], rules: Rules, dry_run: bool = False) -> Dict[str, Any]:
@@ -14807,10 +15023,25 @@ def overnight_promote_campaign(campaign_dir: Path, cfg: Dict[str, Any], rules: R
             state["promotion"]["status"] = "RECOVERY_REQUIRED"
             atomic_json(manifest_path, state)
             raise
+        # Auxiliary report only: a failure here must never undo or fail a
+        # committed promotion. A campaign-local copy is the fallback.
+        try:
+            inbox = update_out_of_taxonomy_inbox(
+                Path(canonical["final"]).parent / OUT_OF_TAXONOMY_FILE,
+                records, campaign_dir.name)
+        except Exception as exc:
+            LOG.warning("CAIXA FORA DA TAXONOMIA nao atualizada: %s", exc)
+            try:
+                inbox = update_out_of_taxonomy_inbox(
+                    campaign_dir / OUT_OF_TAXONOMY_FILE, records, campaign_dir.name)
+                inbox["fallback"] = True
+            except Exception as exc2:
+                inbox = {"error": safe(exc2)}
         state["promotion"] = {
             "status": "COMMITTED", "cohort_count": len(keys),
             "classification_rows": len(records),
             "without_classification_output": len(keys) - len(records),
+            "out_of_taxonomy_inbox": inbox,
             "backups": str(backup_dir),
             "baseline_stats": stats,
             "human_taxonomy_approved": False,
@@ -15133,6 +15364,24 @@ def _run_menu_campaign_blocks(args, cfg, rules) -> int:
     return 0
 
 
+def _yield_summary_line(stats: Dict[str, Any]) -> str:
+    """One readable line: how many SKUs were really classified, and why not."""
+    y = (stats or {}).get("yield")
+    if not isinstance(y, dict):
+        return ""
+    total = sum(int(v or 0) for v in y.values())
+    if total <= 0:
+        return ""
+    done = int(y.get("classified", 0))
+    return (
+        f"RENDIMENTO | classificados: {done}/{total} ({100.0 * done / total:.1f}%)"
+        f" | com evidencia, sem fechamento (revisar): {int(y.get('review_unresolved', 0))}"
+        f" | sem evidencia do SKU: {int(y.get('no_target_evidence', 0))}"
+        f" | sem registro: {int(y.get('other_without_output', 0))}"
+        f" | protegidos inalterados: {int(y.get('protected_unchanged', 0))}"
+    )
+
+
 def overnight_promote_pending_auto(cfg, rules) -> int:
     """End-to-end step of "Processo completo": write every COMPLETE isolated
     campaign into the Final workbook. dry-run first; real write only if the
@@ -15152,6 +15401,13 @@ def overnight_promote_pending_auto(cfg, rules) -> int:
             print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
             if report.get("status") != "COMMITTED":
                 raise RuntimeError("CENTRALIZE_NOT_COMMITTED: " + folder.name)
+            line = _yield_summary_line(report.get("baseline_stats") or {})
+            if line:
+                print(line)
+            inbox = report.get("out_of_taxonomy_inbox") or {}
+            if inbox.get("file") and inbox.get("total"):
+                print(f"FORA DA TAXONOMIA | +{inbox.get('added_or_updated', 0)} nesta campanha"
+                      f" | {inbox.get('total')} no total | {inbox['file']}")
         print("\nGRAVACAO NA BASE FINAL CONCLUIDA.")
         return 0
 

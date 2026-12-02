@@ -278,5 +278,92 @@ class ScaleBlocksAndResumeTests(unittest.TestCase):
                 self.assertEqual([f.name for f, _ in pp._night_incomplete_campaigns()], ["a"])
 
 
+class OutputOnlyCohortCapTests(unittest.TestCase):
+    """Regression: the classification worker rejected sublots above 20 SKUs
+    (OUTPUT_ONLY_INVALID_COHORT_STATE) after the sublot cap was raised."""
+
+    def _run(self, cohort_count):
+        import gc, json, tempfile, types
+        # Windows keeps SQLite files locked until the connection is collected.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            run = Path(d)
+            (run / "run_report.json").write_text(json.dumps(
+                {"mode": "ISOLATED_RAW_EMPTY_CONTROLLED", "cohort_count": cohort_count}), encoding="utf-8")
+            for name in ("master.xlsx", "final.xlsx", "cache.sqlite", "db.sqlite", "out.xlsx",
+                         "raw_empty_cohort.xlsx", "inv.xlsx"):
+                (run / name).write_bytes(b"")
+            args = types.SimpleNamespace(
+                mode="classify", cache=str(run / "cache.sqlite"), master=str(run / "master.xlsx"),
+                final=str(run / "final.xlsx"), input=str(run / "raw_empty_cohort.xlsx"),
+                db=str(run / "db.sqlite"), output=str(run / "out.xlsx"),
+                inventory_output=str(run / "inv.xlsx"))
+            cfg = {"files": {}, "_nightly_output_only": True}
+            try:
+                pp.run_pipeline(args, cfg, None)
+            except Exception as exc:  # anything after the cohort gate is irrelevant here
+                message = str(exc)
+                exc = None
+                gc.collect()
+                return message
+            gc.collect()
+            return ""
+
+    def test_sublots_up_to_the_cap_pass_the_cohort_gate(self):
+        for n in (20, 50, 1000):
+            self.assertNotIn("OUTPUT_ONLY_INVALID_COHORT_STATE", self._run(n), n)
+
+    def test_empty_or_oversized_cohorts_are_still_rejected(self):
+        for n in (0, 1001):
+            self.assertIn("OUTPUT_ONLY_INVALID_COHORT_STATE", self._run(n), n)
+
+
+class RerunClassificationAfterPreLlmFailureTests(unittest.TestCase):
+    def _run_dir(self, log_text, **stage):
+        import json, tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        run = Path(d.name)
+        (run / "classification_01.log").write_text(log_text, encoding="utf-8")
+        base = {"status": "FAIL", "attempts": 1, "exit_code": 1, "log": "classification_01.log"}
+        base.update(stage)
+        return run, base
+
+    def test_failure_before_any_jev_traffic_is_rerunnable(self):
+        run, stage = self._run_dir("FLOW CONTRACT OK\nTraceback (most recent call last):\nRuntimeError: X\n")
+        self.assertTrue(pp._classification_failed_before_llm(run, stage))
+
+    def test_any_jev_traffic_keeps_it_blocked(self):
+        for text in ("LLM BUDGET | provider=jev\nTraceback", "x\nLLM PRE-FLIGHT OK\nTraceback",
+                     "PROGRESSO 3/8\nTraceback"):
+            run, stage = self._run_dir(text)
+            self.assertFalse(pp._classification_failed_before_llm(run, stage), text)
+
+    def test_other_failure_shapes_stay_blocked(self):
+        ok_log = "Traceback (most recent call last):\nRuntimeError: X\n"
+        for extra in ({"attempts": 2}, {"exit_code": 2}, {"status": "PASS"}, {"log": ""}):
+            run, stage = self._run_dir(ok_log, **extra)
+            self.assertFalse(pp._classification_failed_before_llm(run, stage), extra)
+
+    def test_blocked_campaign_is_listed_for_resume_only_in_that_case(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for name, log in (("pre", "Traceback\nRuntimeError: X\n"),
+                              ("paid", "LLM BUDGET x\nTraceback\n")):
+                run = root / "run_" + name if False else root / ("run_" + name)
+                run.mkdir()
+                (run / "classification_01.log").write_text(log, encoding="utf-8")
+                (run / "run_report.json").write_text(json.dumps({"stages": {"classification": {
+                    "status": "FAIL", "attempts": 1, "exit_code": 1,
+                    "log": "classification_01.log"}}}), encoding="utf-8")
+                camp = root / "campaigns" / name
+                camp.mkdir(parents=True)
+                (camp / "campaign.json").write_text(json.dumps({
+                    "status": "BLOCKED", "night_output_only": True, "tavily_pool": True,
+                    "active_run": str(run)}), encoding="utf-8")
+            with patch.object(pp, "OUT", root):
+                self.assertEqual([f.name for f, _ in pp._night_incomplete_campaigns()], ["pre"])
+
+
 if __name__ == "__main__":
     unittest.main()

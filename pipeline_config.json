@@ -252,7 +252,7 @@
     "offline_mode": true,
     "rerank_max_length": 192,
     "rerank_types": false,
-    "rerank_taxonomy": true,
+    "rerank_taxonomy": false,
     "direct_stage1_threshold": 4
   },
   "clef": {
@@ -326,5 +326,16 @@
   "classification_v42": {
     "default_provider": "jev",
     "max_type_candidates": 8
+  },
+  "local_hints": {
+    "enabled": false,
+    "tfidf_enabled": true,
+    "gold_path": "C:\\p\\Gold_9070.xlsx",
+    "cache_dir": ".cache/local_hints",
+    "min_pair_support": 2,
+    "top_k_pairs": 3,
+    "gliner_enabled": true,
+    "gliner_model": "",
+    "gliner_threshold": 0.45
   }
 }

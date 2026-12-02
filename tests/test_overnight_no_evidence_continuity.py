@@ -231,12 +231,11 @@ class OvernightNoEvidenceContinuityTests(unittest.TestCase):
             final = pd.read_excel(staged["final"], keep_default_na=False)
             empty = final.loc[final["Modelo"] == "EMPTY"].iloc[0]
             good = final.loc[final["Modelo"] == "GOOD"].iloc[0]
-            self.assertEqual(empty["Status Processamento"], "PENDENTE")
-            self.assertEqual(empty["Status Coleta"], "SEM_EVIDENCIA")
-            self.assertEqual(empty["Reason Code"], "NIGHTLY_NO_USABLE_RAW")
+            self.assertEqual(list(final.columns), pp.BASELINE_PUBLIC_COLUMNS)
+            self.assertEqual(empty["Revisão"], "REVISAR")
+            self.assertEqual(empty["Próxima Ação"], "REVISAR_MANUAL_SEM_EVIDENCIA")
             self.assertEqual(empty["Category General"], "")
             self.assertEqual(empty["FAMILY"], "")
-            self.assertEqual(empty["Auto Eligible"], "NÃO")
             self.assertEqual(good["FAMILY"], "DRILL")
 
     def test_all_no_evidence_exports_valid_empty_workbook(self):
