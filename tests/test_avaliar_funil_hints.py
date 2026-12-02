@@ -144,3 +144,78 @@ class JevModeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProducaoModeTests(unittest.TestCase):
+    """Reproducao de gate + reparo com um JEV falso (sem rede, sem custo)."""
+
+    def setUp(self):
+        self.rules = core.Rules(core.ROOT / "regras_negocio.json")
+        active = [t for t in self.rules.types
+                  if t not in self.rules.passive_types and len(core._taxonomy_pairs_for_type(self.rules, t)) >= 1]
+        self.typ = active[0]
+        self.good = sorted(core._taxonomy_pairs_for_type(self.rules, self.typ))[0]
+        self.bad = next(p for p in sorted(self.rules.valid_pairs)
+                        if p != ("OTHERS", "OTHERS") and p not in core._taxonomy_pairs_for_type(self.rules, self.typ)
+                        and p != self.good)
+        self.s1 = SimpleNamespace(identity_best="STRONG")
+        self.raw = SimpleNamespace(raw_hash="h")
+        self.item = {"brand": "B", "model": "M", "type": self.typ, "pair": core._pair_label(self.good)}
+        self.usage = {"clef_taxonomy_probability": 0.95, "clef_taxonomy_confidence": 0.9,
+                      "clef_taxonomy_margin": 0.5, "clef_type_probability": 0.95, "clef_type_confidence": 0.9}
+
+    def _data(self, pair, power):
+        return {"decision": "RESOLVED", "product_type": self.typ, "category_general": pair[0],
+                "family": pair[1], "power": power}
+
+    def _funnel(self, first, repaired):
+        calls = []
+
+        class F:
+            def classify(s, *a):
+                calls.append("classify")
+                return first, False, dict(self.usage)
+
+            def repair_type_taxonomy_conflict(s, *a):
+                calls.append("repair")
+                return repaired, False, dict(self.usage)
+
+        return F(), calls
+
+    def test_conflict_with_known_power_is_repaired_by_production_path(self):
+        f, calls = self._funnel(self._data(self.bad, "AC"), self._data(self.good, "AC"))
+        rec = tool.production_record(self.item, f, self.rules, {}, self.s1, self.raw, "k")
+        self.assertEqual(calls, ["classify", "repair"])
+        self.assertEqual((rec["conflict"], rec["leak"], rec["repair_called"], rec["raw_ok"]), (1, 0, 1, 0))
+        self.assertEqual((rec["written"], rec["final_ok"], rec["auto"]), (1, 1, 1))
+
+    def test_conflict_with_unknown_power_leaks_and_only_simulates_repair(self):
+        f, calls = self._funnel(self._data(self.bad, "UNKNOWN"), self._data(self.good, "UNKNOWN"))
+        rec = tool.production_record(self.item, f, self.rules, {}, self.s1, self.raw, "k")
+        self.assertEqual(calls, ["classify", "repair"])
+        self.assertEqual((rec["leak"], rec["repair_called"], rec["sim_called"]), (1, 0, 1))
+        # producao grava o par conflitante (DOUBLE_CHECK); a simulacao acertaria
+        self.assertEqual((rec["written"], rec["final_ok"], rec["auto"], rec["sim_ok"]), (1, 0, 0, 1))
+        summ = tool.summarize_producao([rec]).set_index("Metrica")["Valor"]
+        self.assertEqual(summ["VAZAMENTO DO GATE (conflito + poder UNKNOWN, sem reparo)"], 1)
+        self.assertEqual(summ["  ganho liquido projetado (SKUs)"], 1)
+        self.assertEqual(summ["Acerto real projetado com a reordenacao %"], 100.0)
+
+    def test_clean_decision_has_no_repair_call(self):
+        f, calls = self._funnel(self._data(self.good, "AC"), {})
+        rec = tool.production_record(self.item, f, self.rules, {}, self.s1, self.raw, "k")
+        self.assertEqual(calls, ["classify"])
+        self.assertEqual((rec["conflict"], rec["final_ok"], rec["auto"]), (0, 1, 1))
+
+    def test_unresolved_repair_is_not_written(self):
+        f, _ = self._funnel(self._data(self.bad, "AC"), {"decision": "INSUFFICIENT_EVIDENCE"})
+        rec = tool.production_record(self.item, f, self.rules, {}, self.s1, self.raw, "k")
+        self.assertEqual((rec["repair_called"], rec["written"], rec["final_ok"]), (1, 0, 0))
+
+    def test_summary_auto_precision(self):
+        good = {"written": 1, "auto": 1, "final_ok": 1, "raw_ok": 1, "conflict": 0, "leak": 0,
+                "repair_called": 0, "repair_resolved": 0, "seconds": 1.0}
+        wrong = {**good, "final_ok": 0, "raw_ok": 0}
+        summ = tool.summarize_producao([good, good, good, wrong]).set_index("Metrica")["Valor"]
+        self.assertEqual(summ["AUTO_APROVADO: PRECISAO %"], 75.0)
+        self.assertEqual(summ["ACERTO REAL (gravado e certo) % de todos"], 75.0)

@@ -49,6 +49,18 @@ class SugerirSemEvidenciaTests(unittest.TestCase):
             sheets = pd.ExcelFile(out).sheet_names
             self.assertEqual(sheets, ["Sugestoes", "Resumo"])
 
+    def test_pipeline_hook_writes_next_to_final_and_keeps_it(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            final = Path(tmp) / "Base Final.xlsx"
+            self._final().to_excel(final, index=False)
+            before = hashlib.sha256(final.read_bytes()).hexdigest()
+            info = core.write_no_evidence_suggestions(final, {}, self.rules)
+            self.assertEqual(Path(info["file"]).parent, final.parent)
+            self.assertEqual(info["total"], 3)
+            self.assertEqual(info["tfidf"], "desligado")
+            self.assertTrue(Path(info["file"]).is_file())
+            self.assertEqual(hashlib.sha256(final.read_bytes()).hexdigest(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

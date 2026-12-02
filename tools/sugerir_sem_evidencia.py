@@ -142,37 +142,42 @@ def build_suggestions(df, rules, prior=None, min_sibling_support: int = 3, min_s
     return out
 
 
+def generate(final_path, out_path, rules, gold_path: str = "") -> dict:
+    """Le a Base Final (somente leitura) e grava a planilha de sugestoes."""
+    import pandas as pd
+
+    df = pd.read_excel(final_path, dtype=str).fillna("")
+    prior = None
+    tfidf = "desligado"
+    if gold_path:
+        import local_hints
+
+        prior = local_hints.GoldPrior(gold_path, rules.valid_pairs)
+        tfidf = "ok" if prior.available else f"indisponivel ({prior.reason})"
+    rows = build_suggestions(df, rules, prior)
+    result = pd.DataFrame(rows)
+    by_conc = dict(Counter(result["Concordancia"])) if len(result) else {}
+    summary = pd.DataFrame({"Concordancia": list(by_conc), "SKUs": list(by_conc.values())})
+    out = Path(out_path)
+    tmp = out.with_suffix(".tmp.xlsx")
+    with pd.ExcelWriter(tmp, engine="openpyxl") as xw:
+        result.to_excel(xw, sheet_name="Sugestoes", index=False)
+        summary.to_excel(xw, sheet_name="Resumo", index=False)
+    tmp.replace(out)
+    return {"file": str(out), "total": len(result), "by_concordancia": by_conc, "tfidf": tfidf}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--final", required=True)
     ap.add_argument("--gold", default="")
     ap.add_argument("--out", default="Sugestoes_Sem_Evidencia.xlsx")
     args = ap.parse_args(argv)
-
-    import pandas as pd
-
     rules = core.Rules(core.ROOT / "regras_negocio.json")
-    df = pd.read_excel(args.final, dtype=str).fillna("")
-    prior = None
-    if args.gold:
-        import local_hints
-
-        prior = local_hints.GoldPrior(args.gold, rules.valid_pairs)
-        print("TF-IDF do Gold:", "ok" if prior.available else f"indisponivel ({prior.reason})")
-    rows = build_suggestions(df, rules, prior)
-    result = pd.DataFrame(rows)
-    summary = (
-        result["Concordancia"].value_counts().rename_axis("Concordancia").reset_index(name="SKUs")
-        if len(result) else pd.DataFrame({"Concordancia": [], "SKUs": []})
-    )
-    tmp = Path(args.out).with_suffix(".tmp.xlsx")
-    with pd.ExcelWriter(tmp, engine="openpyxl") as xw:
-        result.to_excel(xw, sheet_name="Sugestoes", index=False)
-        summary.to_excel(xw, sheet_name="Resumo", index=False)
-    tmp.replace(args.out)
-    print(f"SKUs sem evidencia: {len(result)} | por concordancia: "
-          f"{dict(zip(summary['Concordancia'], summary['SKUs'])) if len(result) else {}}")
-    print(f"Arquivo: {args.out}  (Base Final NAO foi alterada)")
+    info = generate(args.final, args.out, rules, args.gold)
+    print(f"TF-IDF do Gold: {info['tfidf']}")
+    print(f"SKUs sem evidencia: {info['total']} | por concordancia: {info['by_concordancia']}")
+    print(f"Arquivo: {info['file']}  (Base Final NAO foi alterada)")
     return 0
 
 

@@ -21,6 +21,15 @@ roda o JEV real em 2 bracos, sem dicas locais, e mede se ele ESCOLHE certo:
 Cada SKU e processado nos dois bracos em seguida (ordem alternada), cada braco
 com cache proprio, para nao haver contaminacao. Limite de chamadas: --jev-max-calls.
 
+Modo --producao (GASTA chamadas do JEV, ~1 por SKU + 1 por conflito): reproduz o
+caminho real depois do funil: JEV -> _clef_auto_gate -> (conflito tipo x par)
+repair_type_taxonomy_conflict -> gate de novo. Mede o que iria para a Base Final
+(acerto real), a precisao do que o gate aprovaria como AUTO e o "vazamento do
+gate": conflitos tipo x par que ficam sem reparo porque o poder veio UNKNOWN
+(CLEF_POWER_UNVERIFIED vem antes da checagem de conflito). Para esses casos o
+script tambem SIMULA o reparo, para medir quanto a reordenacao do gate ganharia,
+sem alterar o pipeline.
+
 NAO altera Base Final, cache, Gold nem pipeline. Grava somente o .xlsx de saida
 e um .jsonl de progresso (retomavel com --resume).
 
@@ -287,6 +296,167 @@ def write_jev_report(records, out: Path, args):
     print(f"\nArquivo: {out}  (Base Final, cache, Gold e pipeline NAO foram alterados)")
 
 
+def _pair_view(rules, data):
+    """Tipo/par de uma decisao e se ela seria gravada na Base Final."""
+    typ = core.safe(data.get("product_type"))
+    cg, fam = core.safe(data.get("category_general")), core.safe(data.get("family"))
+    pair = core._pair_label((cg, fam))
+    valid = (
+        core.safe(data.get("decision")) == "RESOLVED" and typ in rules.types
+        and (cg, fam) in rules.valid_pairs and (cg, fam) != ("OTHERS", "OTHERS")
+    )
+    allowed = core._taxonomy_pairs_for_type(rules, typ) if typ in rules.types else set()
+    compat = (not allowed) or (cg, fam) in allowed
+    return {"type": typ, "pair": pair, "valid": valid, "compat": compat,
+            "power": core.safe(data.get("power")) or "UNKNOWN"}
+
+
+def production_record(item, funnel, rules, cfg, s1, raw, key):
+    """Reproduz a decisao de producao para um SKU (sem tocar em arquivos)."""
+    t0 = time.monotonic()
+    data, _cached, usage = funnel.classify(key, raw.raw_hash, item["brand"], item["model"], s1)
+    auto_ok, reason = core._clef_auto_gate(data, usage, rules, s1, cfg)
+    raw_view = _pair_view(rules, data)
+    conflict = raw_view["valid"] and not raw_view["compat"]
+    rec = {
+        "brand": item["brand"], "model": item["model"], "type": item["type"], "pair": item["pair"],
+        "raw": raw_view, "raw_ok": int(raw_view["type"] == item["type"] and raw_view["pair"] == item["pair"]),
+        "raw_gate": reason, "raw_auto": int(auto_ok), "conflict": int(conflict),
+        "leak": int(conflict and reason == "CLEF_POWER_UNVERIFIED"),
+        "repair_called": 0, "repair_resolved": 0, "sim_called": 0,
+    }
+    repair_enabled = bool(((cfg.get("clef", {}) or {}).get("repair", {}) or {}).get("enabled", True))
+    final_data, final_usage, final_reason, final_auto = data, usage, reason, auto_ok
+    if conflict and repair_enabled and (reason == "CLEF_TYPE_TAXONOMY_CONFLICT" or rec["leak"]):
+        rdata, _hit, rusage = funnel.repair_type_taxonomy_conflict(
+            key, raw.raw_hash, item["brand"], item["model"], s1, data, usage)
+        resolved = core.safe(rdata.get("decision")) == "RESOLVED"
+        merged = core._merge_clef_usage(usage, rusage) if resolved else usage
+        r_auto, r_reason = core._clef_auto_gate(rdata, merged, rules, s1, cfg) if resolved else (False, "REPAIR_INSUFFICIENT")
+        if reason == "CLEF_TYPE_TAXONOMY_CONFLICT":      # caminho real de producao
+            rec["repair_called"], rec["repair_resolved"] = 1, int(resolved)
+            final_data = rdata if resolved else None
+            final_auto, final_reason = r_auto, r_reason
+        else:                                             # vazamento: apenas simulacao
+            rec["sim_called"] = 1
+            sv = _pair_view(rules, rdata) if resolved else None
+            rec["sim_written"] = int(bool(sv and sv["valid"] and sv["compat"]))
+            rec["sim_ok"] = int(bool(rec["sim_written"] and sv["type"] == item["type"] and sv["pair"] == item["pair"]))
+    final_view = _pair_view(rules, final_data) if final_data else None
+    if final_view is None:
+        written = False
+    elif rec["repair_called"]:
+        written = bool(final_view["valid"] and final_view["compat"])
+    else:
+        written = bool(final_view["valid"])
+    rec["written"] = int(written)
+    rec["final_type"] = final_view["type"] if (final_view and written) else ""
+    rec["final_pair"] = final_view["pair"] if (final_view and written) else ""
+    rec["final_ok"] = int(written and rec["final_type"] == item["type"] and rec["final_pair"] == item["pair"])
+    rec["final_gate"], rec["auto"] = final_reason, int(bool(written and final_auto))
+    rec["seconds"] = round(time.monotonic() - t0, 2)
+    return rec
+
+
+def summarize_producao(records):
+    import pandas as pd
+
+    n = len(records)
+    if not n:
+        return pd.DataFrame(columns=["Metrica", "Valor"])
+
+    def pct(a, b):
+        return round(100 * a / b, 1) if b else None
+
+    written = [r for r in records if r["written"]]
+    auto = [r for r in records if r["auto"]]
+    dc = [r for r in written if not r["auto"]]
+    conflicts = [r for r in records if r["conflict"]]
+    repaired = [r for r in records if r["repair_called"]]
+    leaks = [r for r in records if r["leak"]]
+    sims = [r for r in leaks if r["sim_called"]]
+    gain = sum(r.get("sim_ok", 0) - r["final_ok"] for r in sims)
+    rows = [
+        ("SKUs avaliados", n),
+        ("Escolha bruta do JEV: tipo+par certos %", pct(sum(r["raw_ok"] for r in records), n)),
+        ("Gravados na Base Final %", pct(len(written), n)),
+        ("ACERTO REAL (gravado e certo) % de todos", pct(sum(r["final_ok"] for r in records), n)),
+        ("Precisao do que e gravado %", pct(sum(r["final_ok"] for r in written), len(written))),
+        ("Gravado errado % de todos", pct(sum(1 - r["final_ok"] for r in written), n)),
+        ("Conflitos tipo x par (escolha bruta)", len(conflicts)),
+        ("  reparados pela producao", len(repaired)),
+        ("  reparo resolveu", sum(r["repair_resolved"] for r in repaired)),
+        ("  certos depois do reparo", sum(r["final_ok"] for r in repaired)),
+        ("VAZAMENTO DO GATE (conflito + poder UNKNOWN, sem reparo)", len(leaks)),
+        ("  desses, certos hoje", sum(r["final_ok"] for r in leaks)),
+        ("  simulacao: certos se o reparo rodasse", sum(r.get("sim_ok", 0) for r in sims)),
+        ("  ganho liquido projetado (SKUs)", gain),
+        ("Acerto real projetado com a reordenacao %", pct(sum(r["final_ok"] for r in records) + gain, n)),
+        ("AUTO_APROVADO: SKUs", len(auto)),
+        ("AUTO_APROVADO: cobertura %", pct(len(auto), n)),
+        ("AUTO_APROVADO: PRECISAO %", pct(sum(r["final_ok"] for r in auto), len(auto))),
+        ("DOUBLE_CHECK (gravado sem AUTO): SKUs", len(dc)),
+        ("DOUBLE_CHECK: precisao %", pct(sum(r["final_ok"] for r in dc), len(dc))),
+        ("Segundos/SKU", round(sum(r["seconds"] for r in records) / n, 2)),
+    ]
+    import pandas as pd
+    return pd.DataFrame(rows, columns=["Metrica", "Valor"])
+
+
+def run_producao(funnel, chosen, rules, cfg, args, tmpdir: Path):
+    progress = Path(args.out).with_suffix(".producao.jsonl")
+    done = {}
+    if args.resume and progress.exists():
+        for line in progress.read_text(encoding="utf-8").splitlines():
+            rec = json.loads(line)
+            done[(rec["brand"], rec["model"])] = rec
+    elif progress.exists():
+        progress.unlink()
+    records = list(done.values())
+    funnel._lh_ready, funnel._lh_status, funnel._lh_logged = True, {}, True
+    funnel._lh_prior = funnel._lh_gliner = None
+    funnel.max_calls_per_run = int(args.jev_max_calls)
+    funnel.preflight()
+    funnel.db = core.ClassificationDB(tmpdir / "producao.sqlite")
+    for idx, (item, s1, raw) in enumerate(chosen, 1):
+        if (item["brand"], item["model"]) in done:
+            continue
+        key = core.business_key(item["brand"], item["model"])
+        try:
+            rec = production_record(item, funnel, rules, cfg, s1, raw, key)
+        except core.OperationalPause as exc:
+            print(f"\nPAUSA: {exc.code}: {exc}\nResultados parciais mantidos; use --resume para continuar.")
+            break
+        records.append(rec)
+        with progress.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if idx % 5 == 0 or idx == len(chosen):
+            print(f"  {idx}/{len(chosen)} SKUs | chamadas JEV: {funnel.api_calls}")
+    return records
+
+
+def write_producao_report(records, out: Path, args):
+    import pandas as pd
+
+    resumo = summarize_producao(records)
+    detalhe = pd.DataFrame([{
+        "Marca": r["brand"], "Modelo": r["model"], "Tipo revisado": r["type"], "Par revisado": r["pair"],
+        "JEV tipo": r["raw"]["type"], "JEV par": r["raw"]["pair"], "JEV poder": r["raw"]["power"],
+        "JEV certo": r["raw_ok"], "Gate bruto": r["raw_gate"], "Conflito": r["conflict"],
+        "Vazamento": r["leak"], "Reparo (producao)": r["repair_called"],
+        "Gravado": r["written"], "Tipo gravado": r["final_type"], "Par gravado": r["final_pair"],
+        "Certo": r["final_ok"], "AUTO": r["auto"], "Gate final": r["final_gate"],
+        "Simulacao reparo certo": r.get("sim_ok", ""),
+    } for r in records])
+    tmpx = out.with_suffix(".tmp.xlsx")
+    with pd.ExcelWriter(tmpx, engine="openpyxl") as xw:
+        resumo.to_excel(xw, sheet_name="Producao", index=False)
+        detalhe.to_excel(xw, sheet_name="SKUs", index=False)
+    tmpx.replace(out)
+    print("\n" + resumo.to_string(index=False))
+    print(f"\nArquivo: {out}  (Base Final, cache, Gold e pipeline NAO foram alterados)")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--final", required=True)
@@ -301,6 +471,10 @@ def main(argv=None) -> int:
     ap.add_argument("--jev", action="store_true",
                     help="roda o JEV real em 2 bracos (reranker ligado/desligado); GASTA chamadas")
     ap.add_argument("--jev-max-calls", type=int, default=260)
+    ap.add_argument("--producao", action="store_true",
+                    help="reproduz JEV + gate + reparo (acerto real); GASTA ~1-2 chamadas por SKU")
+    ap.add_argument("--reranker", choices=["config", "on", "off"], default="config",
+                    help="reranker da taxonomia no modo --producao (padrao: o da config)")
     args = ap.parse_args(argv)
 
     import os
@@ -342,6 +516,20 @@ def main(argv=None) -> int:
 
     # 2) TF-IDF sem os grupos testados
     tmp = Path(tempfile.mkdtemp(prefix="avaliar_funil_"))
+    if args.producao:
+        tmp = Path(tempfile.mkdtemp(prefix="avaliar_funil_prod_"))
+        jev_model = core.safe((cfg.get("jev", {}) or {}).get("model")) or "jev-latest"
+        funnel = core.ClefFunnelClassifier(rules=rules, cfg=cfg, db=None, provider="jev", model=jev_model)
+        if args.reranker != "config":
+            funnel.rerank_taxonomy = args.reranker == "on"
+        print(f"MODO PRODUCAO: ate {args.jev_max_calls} chamadas | modelo {jev_model} | "
+              f"reranker taxonomia: {'ligado' if funnel.rerank_taxonomy else 'desligado'} | {len(chosen)} SKUs")
+        records = run_producao(funnel, chosen, rules, cfg, args, tmp)
+        if not records:
+            print("Nenhum SKU completou.")
+            return 1
+        write_producao_report(records, Path(args.out), args)
+        return 0
     if args.jev:
         tmp = Path(tempfile.mkdtemp(prefix="avaliar_funil_jev_"))
         jev_model = core.safe((cfg.get("jev", {}) or {}).get("model")) or "jev-latest"

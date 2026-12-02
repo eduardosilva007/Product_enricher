@@ -33,6 +33,20 @@ class GoldPriorTests(unittest.TestCase):
             self.assertTrue(again.available)
             self.assertEqual(len(list((Path(tmp) / "c").glob("*.pkl"))), 1)
 
+    def test_reviewed_aliases_recover_variant_labels(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            gold = Path(tmp) / "gold.xlsx"
+            rows = [("Philips", f"HD{i}", "OTHERS", "AIRFRYER") for i in range(4)]
+            rows += [("Bosch", f"GSB {i}", "POWER TOOLS", "DRILLS") for i in range(4)]
+            pd.DataFrame(rows, columns=["Marca", "Modelo", "Category General", "FAMILY"]).to_excel(gold, index=False)
+            valid = PAIRS | {("OTHERS", "AIR FRYER")}
+            prior = local_hints.GoldPrior(str(gold), valid, cache_dir=str(Path(tmp) / "c"))
+            self.assertTrue(prior.available, prior.reason)
+            self.assertEqual(prior.top_pairs("Philips", "HD9", 1)[0][0], "OTHERS | AIR FRYER")
+            semalias = local_hints.GoldPrior(str(gold), valid, cache_dir=str(Path(tmp) / "c2"),
+                                             aliases_path=str(Path(tmp) / "inexistente.json"))
+            self.assertFalse(semalias.available)  # sem alias, AIRFRYER nao e par valido
+
     def test_missing_gold_degrades(self):
         prior = local_hints.GoldPrior("/nao/existe.xlsx", PAIRS)
         self.assertFalse(prior.available)

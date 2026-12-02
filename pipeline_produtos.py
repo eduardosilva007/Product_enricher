@@ -14655,6 +14655,20 @@ def update_out_of_taxonomy_inbox(path: Path, records: List[Dict[str, Any]],
 
 
 
+def write_no_evidence_suggestions(final_path: Path, cfg: Dict[str, Any], rules: Rules) -> Dict[str, Any]:
+    """Sugestoes locais de Category|FAMILY para SKUs sem evidencia (relatorio auxiliar).
+
+    Somente leitura sobre a Base Final; nunca grava nela. Falha aqui nao pode
+    desfazer uma promocao ja gravada (o chamador captura a excecao).
+    """
+    sys.modules.setdefault("pipeline_produtos", sys.modules[__name__])
+    from tools import sugerir_sem_evidencia as _sug
+
+    gold = safe((cfg.get("local_hints", {}) or {}).get("gold_path"))
+    return _sug.generate(
+        final_path, Path(final_path).parent / "Sugestoes_Sem_Evidencia.xlsx", rules, gold)
+
+
 def overnight_promote_campaign(campaign_dir: Path, cfg: Dict[str, Any], rules: Rules, dry_run: bool = False) -> Dict[str, Any]:
     """Commit verified isolated RAW + classifications into canonical cache/Excel.
 
@@ -15037,11 +15051,18 @@ def overnight_promote_campaign(campaign_dir: Path, cfg: Dict[str, Any], rules: R
                 inbox["fallback"] = True
             except Exception as exc2:
                 inbox = {"error": safe(exc2)}
+        try:
+            no_evidence_suggestions = write_no_evidence_suggestions(
+                Path(canonical["final"]), cfg, rules)
+        except Exception as exc:
+            LOG.warning("SUGESTOES SEM EVIDENCIA nao geradas: %s", exc)
+            no_evidence_suggestions = {"error": safe(exc)}
         state["promotion"] = {
             "status": "COMMITTED", "cohort_count": len(keys),
             "classification_rows": len(records),
             "without_classification_output": len(keys) - len(records),
             "out_of_taxonomy_inbox": inbox,
+            "no_evidence_suggestions": no_evidence_suggestions,
             "backups": str(backup_dir),
             "baseline_stats": stats,
             "human_taxonomy_approved": False,
@@ -15408,6 +15429,10 @@ def overnight_promote_pending_auto(cfg, rules) -> int:
             if inbox.get("file") and inbox.get("total"):
                 print(f"FORA DA TAXONOMIA | +{inbox.get('added_or_updated', 0)} nesta campanha"
                       f" | {inbox.get('total')} no total | {inbox['file']}")
+            sug = report.get("no_evidence_suggestions") or {}
+            if sug.get("file"):
+                print(f"SEM EVIDENCIA | sugestoes para {sug.get('total', 0)} SKU(s) | "
+                      f"concordancia: {sug.get('by_concordancia', {})} | {sug['file']}")
         print("\nGRAVACAO NA BASE FINAL CONCLUIDA.")
         return 0
 

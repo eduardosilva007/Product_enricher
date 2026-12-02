@@ -15,6 +15,7 @@ modelo faltar, o modulo degrada para "sem dica" e registra o motivo.
 from __future__ import annotations
 
 import hashlib
+import json
 import pickle
 import re
 from pathlib import Path
@@ -48,11 +49,15 @@ class GoldPrior:
     """Classificador TF-IDF do Gold. Treino unico, cache em disco."""
 
     def __init__(self, gold_path: str, valid_pairs: Iterable[Tuple[str, str]],
-                 cache_dir: str = ".cache/local_hints", min_pair_support: int = 2):
+                 cache_dir: str = ".cache/local_hints", min_pair_support: int = 2,
+                 aliases_path: str = ""):
         self.gold_path = Path(gold_path)
         self.valid_pairs = {(_s(a), _s(b)) for a, b in valid_pairs}
         self.cache_dir = Path(cache_dir)
         self.min_pair_support = max(1, int(min_pair_support))
+        default_aliases = Path(__file__).resolve().parent / "experiments" / "local_classifier_v5" / "taxonomy_normalization.json"
+        self.aliases_path = Path(aliases_path) if aliases_path else default_aliases
+        self._aliases = self._read_aliases()
         self.available = False
         self.reason = ""
         self._vec = None
@@ -61,9 +66,23 @@ class GoldPrior:
         self.rows = 0
         self._load()
 
+    def _read_aliases(self) -> Dict[Tuple[str, str], Tuple[str, str]]:
+        """Equivalencias conservadoras ja revisadas (grafia, plural, typo)."""
+        try:
+            data = json.loads(self.aliases_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        out: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        for row in data.get("pair_aliases", []) or []:
+            src, dst = row.get("from") or [], row.get("to") or []
+            if len(src) == 2 and len(dst) == 2:
+                out[(_s(src[0]).upper(), _s(src[1]).upper())] = (_s(dst[0]), _s(dst[1]))
+        return out
+
     def _fingerprint(self) -> str:
         st = self.gold_path.stat()
-        raw = f"{self.gold_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{self.min_pair_support}|{len(self.valid_pairs)}"
+        alias_sig = len(self._aliases)
+        raw = f"{self.gold_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{self.min_pair_support}|{len(self.valid_pairs)}|{alias_sig}"
         return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
     def _load(self) -> None:
@@ -104,6 +123,7 @@ class GoldPrior:
             cat, fam = _s(cat), _s(fam)
             if cat.upper() in _BLANK or fam.upper() in _BLANK:
                 continue
+            cat, fam = self._aliases.get((cat.upper(), fam.upper()), (cat, fam))
             if (cat, fam) not in self.valid_pairs:
                 continue
             if cat.upper() == "OTHERS" and fam.upper() == "OTHERS":
