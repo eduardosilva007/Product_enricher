@@ -37,6 +37,8 @@ class OvernightQualityGatesTests(unittest.TestCase):
             "safe": lambda x: str(x or "").strip(),
             "_unit_score": lambda x: float(x or 0.0),
             "_taxonomy_pairs_for_type": lambda rules, typ: {("OTHERS", "DRILL")},
+            "_taxonomy_pairs_for_sku": lambda rules, typ, brand="", model="": {("OTHERS", "DRILL")},
+            "_sku_scoped_pairs_enabled": lambda cfg: True,
         }
         exec(compile(src, "<gate-test>", "exec"), ns)
         gate = ns["_clef_auto_gate"]

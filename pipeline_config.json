@@ -272,6 +272,7 @@
     "auto_approval": {
       "require_strong_identity": true,
       "require_type_taxonomy_compatible": true,
+      "scope_evidence_rules_to_sku": true,
       "min_taxonomy_probability": 0.7,
       "min_taxonomy_confidence": 0.5,
       "min_taxonomy_margin": 0.2,

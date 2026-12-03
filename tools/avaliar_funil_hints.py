@@ -315,7 +315,8 @@ def production_record(item, funnel, rules, cfg, s1, raw, key):
     """Reproduz a decisao de producao para um SKU (sem tocar em arquivos)."""
     t0 = time.monotonic()
     data, _cached, usage = funnel.classify(key, raw.raw_hash, item["brand"], item["model"], s1)
-    auto_ok, reason = core._clef_auto_gate(data, usage, rules, s1, cfg)
+    auto_ok, reason = core._clef_auto_gate(
+        data, usage, rules, s1, cfg, item["brand"], item["model"])
     raw_view = _pair_view(rules, data)
     conflict = raw_view["valid"] and not raw_view["compat"]
     rec = {
@@ -332,7 +333,9 @@ def production_record(item, funnel, rules, cfg, s1, raw, key):
             key, raw.raw_hash, item["brand"], item["model"], s1, data, usage)
         resolved = core.safe(rdata.get("decision")) == "RESOLVED"
         merged = core._merge_clef_usage(usage, rusage) if resolved else usage
-        r_auto, r_reason = core._clef_auto_gate(rdata, merged, rules, s1, cfg) if resolved else (False, "REPAIR_INSUFFICIENT")
+        r_auto, r_reason = (
+            core._clef_auto_gate(rdata, merged, rules, s1, cfg, item["brand"], item["model"])
+            if resolved else (False, "REPAIR_INSUFFICIENT"))
         if reason == "CLEF_TYPE_TAXONOMY_CONFLICT":      # caminho real de producao
             rec["repair_called"], rec["repair_resolved"] = 1, int(resolved)
             final_data = rdata if resolved else None

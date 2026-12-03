@@ -5615,8 +5615,33 @@ def _unit_score(value: Any) -> float:
 
 
 def _taxonomy_pairs_for_type(rules: Rules, product_type: str) -> set:
-    """Todos os pares Category|FAMILY declarados pelo JSON para um PRODUCT_TYPE."""
+    """Visão AMPLA: todos os pares que o JSON declara para um PRODUCT_TYPE.
+
+    Usada onde não existe SKU (índices globais, documentos do funil e pools de
+    candidatos). Para decidir compatibilidade de UM SKU use
+    ``_taxonomy_pairs_for_sku``: regras de evidência presas a um brand/model
+    não descrevem o tipo inteiro.
+    """
+    return _taxonomy_pairs_for_sku(rules, product_type)
+
+
+def _taxonomy_pairs_for_sku(
+    rules: Rules,
+    product_type: str,
+    brand: str = "",
+    model: str = "",
+) -> set:
+    """Pares Category|FAMILY admissíveis para um PRODUCT_TYPE.
+
+    Com ``brand``/``model`` informados, uma TAXONOMY_EVIDENCE_RULES restrita a
+    um ``brand`` ou ``model_regex`` só entra quando o SKU casa com ela. Sem
+    isso, a família de um único SKU (ex.: OTHERS|PORTABLE WASHER, criada para
+    FANTTIK K100 FLIP) passaria a valer para todo PRESSURE WASHER e o gate
+    deixaria de enxergar o conflito TYPE x taxonomia. Regras por alias, sem
+    brand/model_regex, descrevem o tipo e continuam valendo sempre.
+    """
     typ = safe(product_type)
+    scoped = bool(safe(brand) or safe(model))
     pairs = set()
     for row in rules.taxonomy_rules:
         if safe(row.get("primary_type")) != typ:
@@ -5627,6 +5652,13 @@ def _taxonomy_pairs_for_type(rules: Rules, product_type: str) -> set:
     for row in rules.taxonomy_evidence_rules:
         if safe(row.get("primary_type")) != typ:
             continue
+        if scoped:
+            rule_brand = safe(row.get("brand"))
+            if rule_brand and canonical_display(rule_brand) != canonical_display(brand):
+                continue
+            model_regex = safe(row.get("model_regex"))
+            if model_regex and not re.search(model_regex, safe(model), flags=re.I):
+                continue
         pair = (safe(row.get("category_general")), safe(row.get("family")))
         if pair in rules.valid_pairs:
             pairs.add(pair)
@@ -5636,6 +5668,12 @@ def _taxonomy_pairs_for_type(rules: Rules, product_type: str) -> set:
         if pair in rules.valid_pairs:
             pairs.add(pair)
     return pairs
+
+
+def _sku_scoped_pairs_enabled(cfg: Dict[str, Any]) -> bool:
+    """Kill switch do escopo por SKU (gate e repair). Padrão ligado."""
+    policy = (cfg.get("clef", {}) or {}).get("auto_approval", {}) or {}
+    return bool(policy.get("scope_evidence_rules_to_sku", True))
 
 
 def _pair_label(pair: Tuple[str, str]) -> str:
@@ -6642,9 +6680,14 @@ class ClefFunnelClassifier:
         max_joint = max(4, int(repair_cfg.get("max_joint_options", 14) or 14))
         type_candidates = type_candidates[:max_types]
 
+        scoped = _sku_scoped_pairs_enabled(self.cfg)
         joint_criteria: Dict[str, str] = {}
         for typ in type_candidates:
-            for pair in sorted(_taxonomy_pairs_for_type(self.rules, typ)):
+            allowed = (
+                _taxonomy_pairs_for_sku(self.rules, typ, brand, model) if scoped
+                else _taxonomy_pairs_for_type(self.rules, typ)
+            )
+            for pair in sorted(allowed):
                 label = f"{typ} || {_pair_label(pair)}"
                 if label in joint_criteria:
                     continue
@@ -6755,7 +6798,10 @@ class ClefFunnelClassifier:
         if "||" in joint_choice:
             typ, pair_label = [safe(x) for x in joint_choice.split("||", 1)]
         cg, fam = _split_pair_label(pair_label)
-        compatible = (cg, fam) in _taxonomy_pairs_for_type(self.rules, typ)
+        compatible = (cg, fam) in (
+            _taxonomy_pairs_for_sku(self.rules, typ, brand, model) if scoped
+            else _taxonomy_pairs_for_type(self.rules, typ)
+        )
         resolved = (
             joint_choice != "INSUFFICIENT"
             and typ in self.rules.types
@@ -7023,6 +7069,8 @@ def _clef_auto_gate(
     rules: Rules,
     s1: Stage1Result,
     cfg: Dict[str, Any],
+    brand: str = "",
+    model: str = "",
 ) -> Tuple[bool, str]:
     """Gate conservador de AUTO. Clef pode sugerir em REVIEW sem passar neste gate."""
     if safe(data.get("decision")) != "RESOLVED":
@@ -7042,7 +7090,10 @@ def _clef_auto_gate(
 
     policy = (cfg.get("clef", {}) or {}).get("auto_approval", {}) or {}
     if bool(policy.get("require_type_taxonomy_compatible", True)):
-        allowed_pairs = _taxonomy_pairs_for_type(rules, typ)
+        if _sku_scoped_pairs_enabled(cfg):
+            allowed_pairs = _taxonomy_pairs_for_sku(rules, typ, brand, model)
+        else:
+            allowed_pairs = _taxonomy_pairs_for_type(rules, typ)
         if allowed_pairs and (cg, fam) not in allowed_pairs:
             return False, "CLEF_TYPE_TAXONOMY_CONFLICT"
 
@@ -7316,7 +7367,7 @@ def finalize_product(
         power = safe(data.get("power")) or "UNKNOWN"
         cg = safe(data.get("category_general"))
         fam = safe(data.get("family"))
-        auto_ok, gate_reason = _clef_auto_gate(data, usage, rules, s1, cfg)
+        auto_ok, gate_reason = _clef_auto_gate(data, usage, rules, s1, cfg, brand, model)
         if rescue_only and auto_ok:
             auto_ok = False
             gate_reason = "CLEF_RESCUE_ONLY_DOUBLE_CHECK"
@@ -7375,7 +7426,7 @@ def finalize_product(
                 power = safe(data.get("power")) or power
                 cg = safe(data.get("category_general"))
                 fam = safe(data.get("family"))
-                auto_ok, gate_reason = _clef_auto_gate(data, usage, rules, s1, cfg)
+                auto_ok, gate_reason = _clef_auto_gate(data, usage, rules, s1, cfg, brand, model)
                 if rescue_only and auto_ok:
                     auto_ok = False
                     gate_reason = "CLEF_RESCUE_ONLY_DOUBLE_CHECK"
@@ -7400,7 +7451,11 @@ def finalize_product(
                 clef_valid = (
                     typ in rules.types
                     and (cg, fam) in rules.valid_pairs
-                    and (cg, fam) in _taxonomy_pairs_for_type(rules, typ)
+                    and (cg, fam) in (
+                        _taxonomy_pairs_for_sku(rules, typ, brand, model)
+                        if _sku_scoped_pairs_enabled(cfg)
+                        else _taxonomy_pairs_for_type(rules, typ)
+                    )
                 )
             else:
                 return {
