@@ -149,3 +149,6 @@ Desktop.ini
 
 # Local ML experiment caches
 .cache/
+
+# Progresso das avaliacoes offline
+*.jsonl
