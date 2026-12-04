@@ -247,3 +247,121 @@ class PerfVisibilityTests(unittest.TestCase):
         src = inspect.getsource(core._prepare_central_state)
         self.assertIn("VERIFICACAO CENTRAL", src)
         self.assertIn("PERF | audit_committed_classifications", src)
+
+
+class CrashedClassificationResumeTests(unittest.TestCase):
+    """Worker morto no aquecimento: retomar so quando NENHUMA chamada foi gravada.
+
+    Em 04/12/2026 o notebook desligou durante o carregamento do BGE, depois da
+    coleta de 1000 SKUs ja paga. A etapa ficou em RUNNING, sem exit_code e sem
+    a chave "log" (o relatorio e gravado antes do subprocesso iniciar), e a
+    retomada era recusada -- deixando a coleta paga sem como ser promovida.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.run = Path(self._tmp.name)
+        self.db = self.run / "source_classification_db.sqlite"
+        self.isolated = {"files": {"classification_db": str(self.db)}}
+        self.started = "2026-12-04T18:54:44.076930+00:00"
+        self.addCleanup(self._tmp.cleanup)
+
+    def _llm_cache(self, moments):
+        import sqlite3
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS llm_cache (
+                cache_id TEXT PRIMARY KEY, created_at TEXT NOT NULL)""")
+            conn.executemany("INSERT INTO llm_cache VALUES (?,?)",
+                             [(f"c{i}", m) for i, m in enumerate(moments)])
+            conn.commit()
+
+    def _stage(self, **kw):
+        base = {"attempts": 1, "status": "RUNNING", "started_at": self.started}
+        base.update(kw)
+        return base
+
+    def test_retoma_quando_nada_foi_gravado(self):
+        self._llm_cache(["2026-12-01T10:00:00-03:00"])      # de execucao anterior
+        self.assertTrue(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(), self.isolated))
+
+    def test_nao_retoma_com_resposta_gravada_na_etapa(self):
+        """Fuso local no cache x UTC no started_at: comparar como datetime."""
+        self._llm_cache(["2026-12-04T16:30:00-03:00"])      # = 19:30Z, depois do inicio
+        self.assertFalse(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(), self.isolated))
+
+    def test_nao_retoma_se_o_log_mostra_progresso(self):
+        self._llm_cache([])
+        (self.run / "classification_01.log").write_text(
+            "[INFO] PROGRESSO | 12/443\n", encoding="utf-8")
+        self.assertFalse(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(), self.isolated))
+
+    def test_log_sem_progresso_nao_impede(self):
+        self._llm_cache([])
+        (self.run / "classification_01.log").write_text(
+            "[INFO] LLM BUDGET | provider=jev | http_cap=1500\n"
+            "[INFO] LLM PRE-FLIGHT OK | provider=jev\n"
+            "[INFO] SEMANTIC FUNNEL loading\n", encoding="utf-8")
+        self.assertTrue(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(), self.isolated))
+
+    def test_segunda_tentativa_nunca_e_liberada(self):
+        self._llm_cache([])
+        self.assertFalse(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(attempts=2), self.isolated))
+
+    def test_falha_com_exit_code_nao_entra_por_aqui(self):
+        """FAIL tem o seu proprio criterio (_classification_failed_before_llm)."""
+        self._llm_cache([])
+        self.assertFalse(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(status="FAIL", exit_code=1), self.isolated))
+
+    def test_timeout_tambem_vale(self):
+        self._llm_cache([])
+        self.assertTrue(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(status="TIMEOUT", log="classification_01.log"),
+            self.isolated))
+
+    def test_banco_ausente_falha_fechada(self):
+        self.assertFalse(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(), self.isolated))
+
+    def test_tabela_ausente_falha_fechada(self):
+        import sqlite3
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("CREATE TABLE outra (x INTEGER)")
+            conn.commit()
+        self.assertIsNone(core._persisted_llm_calls_since(self.db, self.started))
+        self.assertFalse(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(), self.isolated))
+
+    def test_data_ilegivel_falha_fechada(self):
+        self._llm_cache(["nao-e-data"])
+        self.assertIsNone(core._persisted_llm_calls_since(self.db, self.started))
+        self.assertFalse(core._classification_crashed_without_llm_calls(
+            self.run, self._stage(), self.isolated))
+
+    def test_inicio_ilegivel_falha_fechada(self):
+        self._llm_cache([])
+        self.assertIsNone(core._persisted_llm_calls_since(self.db, "sem-data"))
+
+    def test_conta_apenas_respostas_da_etapa(self):
+        self._llm_cache(["2026-12-01T10:00:00-03:00", "2026-12-04T17:00:00-03:00",
+                         "2026-12-04T16:30:00-03:00"])
+        self.assertEqual(core._persisted_llm_calls_since(self.db, self.started), 2)
+
+    def test_banco_somente_leitura_nao_e_alterado(self):
+        self._llm_cache(["2026-12-01T10:00:00-03:00"])
+        antes = self.db.stat().st_mtime_ns
+        core._persisted_llm_calls_since(self.db, self.started)
+        self.assertEqual(self.db.stat().st_mtime_ns, antes)
+
+    def test_fluxo_de_retomada_reseta_a_etapa_e_preserva_o_log(self):
+        import inspect
+        src = inspect.getsource(core.overnight_run_one)
+        self.assertIn("_classification_crashed_without_llm_calls", src)
+        self.assertIn('reason = "failed_before_llm" if before_llm else "crashed_without_llm"', src)
+        self.assertIn('stages["classification"] = {"attempts": 0}', src)
+        self.assertIn("classification_01.{reason}.log", src)

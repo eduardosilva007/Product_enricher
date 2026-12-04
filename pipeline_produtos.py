@@ -13972,6 +13972,69 @@ def exclusive_campaign_lock():
             try:yield
             finally:fcntl.flock(handle.fileno(),fcntl.LOCK_UN)
 
+def _persisted_llm_calls_since(db_path: Path, since_iso: str) -> Optional[int]:
+    """Respostas do JEV gravadas em ``llm_cache`` a partir de ``since_iso``.
+
+    Devolve None quando NAO da para afirmar (banco ou tabela ausente, data
+    ilegivel). Quem chama trata None como "pode ter gasto" e falha fechado.
+    As datas misturam fuso local (``now_iso``) e UTC (``started_at``), por isso
+    sao comparadas como datetime, nunca como texto.
+    """
+    try:
+        since = datetime.fromisoformat(safe(since_iso))
+    except (TypeError, ValueError):
+        return None
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    if not db_path or not db_path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if "llm_cache" not in tables:
+                return None
+            moments = [r[0] for r in conn.execute("SELECT created_at FROM llm_cache")]
+    except sqlite3.Error:
+        return None
+    total = 0
+    for value in moments:
+        try:
+            moment = datetime.fromisoformat(safe(value))
+        except (TypeError, ValueError):
+            return None      # data ilegivel: nao da para garantir zero
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        if moment >= since:
+            total += 1
+    return total
+
+
+def _classification_crashed_without_llm_calls(run: Path, stage: dict, isolated: dict) -> bool:
+    """True so quando o worker morreu sem NENHUMA resposta JEV persistida.
+
+    Corte de energia, desligamento ou kill externo deixam a etapa em RUNNING,
+    sem ``exit_code`` e sem a chave ``log`` -- o relatorio e gravado ANTES do
+    subprocesso comecar. ``_classification_failed_before_llm`` exige
+    ``status=FAIL`` com codigo 1 e portanto nao cobre esse caso, e sem isto o
+    sublote fica preso: a classificacao nao retoma, a campanha nunca chega a
+    COMPLETE e a coleta -- ja paga -- nao pode ser promovida.
+
+    O criterio e o registro duravel, nao o log: zero linhas em ``llm_cache``
+    desde o inicio da etapa. Resta a janela de UMA chamada em voo no instante
+    do corte, do mesmo tamanho da sondagem de pre-voo.
+    """
+    if int(stage.get("attempts", 0) or 0) != 1:
+        return False
+    if safe(stage.get("status")) not in {"RUNNING", "TIMEOUT"}:
+        return False
+    log = Path(run) / (safe(stage.get("log")) or "classification_01.log")
+    if log.is_file() and "PROGRESSO" in log.read_text(encoding="utf-8", errors="replace"):
+        return False
+    db = safe((isolated.get("files") or {}).get("classification_db"))
+    return _persisted_llm_calls_since(Path(db) if db else None, stage.get("started_at")) == 0
+
+
 def _classification_failed_before_llm(run: Path, stage: dict) -> bool:
     """True only when the classification worker died before ANY JEV traffic: failed
     once (exit 1) and its log never reached the LLM budget/pre-flight lines. Then no
@@ -14057,16 +14120,24 @@ def overnight_run_one(args, cfg, on_run_created=None):
         # failure remains in recovery metadata. Salvage the durable partial
         # workbook ONLY after independent audit; never invoke JEV again.
         previous_classification = stages.get("classification", {})
-        if (args.resume_dir and _classification_failed_before_llm(run, previous_classification)):
-            old_log = run / safe(previous_classification["log"])
-            kept = run / "classification_01.failed_before_llm.log"
-            shutil.move(str(old_log), str(kept))
-            stages["classification_failed_before_llm"] = dict(previous_classification,
-                                                              preserved_log=kept.name)
+        before_llm = (args.resume_dir
+                      and _classification_failed_before_llm(run, previous_classification))
+        crashed_clean = (args.resume_dir and not before_llm
+                         and _classification_crashed_without_llm_calls(
+                             run, previous_classification, isolated))
+        if before_llm or crashed_clean:
+            reason = "failed_before_llm" if before_llm else "crashed_without_llm"
+            old_log = run / (safe(previous_classification.get("log"))
+                             or "classification_01.log")
+            kept = run / f"classification_01.{reason}.log"
+            if old_log.is_file():
+                shutil.move(str(old_log), str(kept))
+            stages[f"classification_{reason}"] = dict(previous_classification,
+                                                      preserved_log=kept.name)
             stages["classification"] = {"attempts": 0}
             atomic_json(run / "run_report.json", state)
-            LOG.warning("CLASSIFICATION RE-RUN | previous failure happened before any JEV call "
-                        "(log preserved: %s); collection is NOT repeated", kept.name)
+            LOG.warning("CLASSIFICATION RE-RUN | %s | nenhuma chamada JEV persistida "
+                        "(log preservado: %s); a coleta NAO e repetida", reason, kept.name)
             previous_classification = stages["classification"]
         if (args.resume_dir and isolated.get("_nightly_output_only")
                 and previous_classification.get("status") == "FAIL"
