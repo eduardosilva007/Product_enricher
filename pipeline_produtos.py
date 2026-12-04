@@ -13337,20 +13337,59 @@ def overnight_examine(run:Path):
 ROOT=Path(__file__).resolve().parent
 OUT=ROOT/"piloto_argentina"/"controlled_night"
 
+DIGEST_PERF_MIN_BYTES = 64*1024*1024   # so arquivos grandes viram linha de log
+
+
 def digest(p):
+    """SHA-256 do arquivo inteiro. Mede e registra quando o arquivo e grande:
+    estes hashes dominam o inicio de cada sublote (cache de centenas de MB)."""
+    started=time.monotonic()
     h=hashlib.sha256()
     with p.open("rb") as stream:
         for chunk in iter(lambda:stream.read(1024*1024),b""):h.update(chunk)
+    try:
+        big=p.stat().st_size>=DIGEST_PERF_MIN_BYTES
+    except OSError:
+        big=False
+    if big:
+        LOG.info("PERF | digest %s=%.1fs",p.name,time.monotonic()-started)
     return h.hexdigest()
 
 def snapshot(src,dst):
     with closing(sqlite3.connect(src.resolve().as_uri()+"?mode=ro",uri=True)) as a:
         with closing(sqlite3.connect(dst)) as b:a.backup(b)
 
+ATOMIC_REPLACE_ATTEMPTS = 5
+ATOMIC_REPLACE_BACKOFF = 0.2     # segundos; dobra a cada tentativa
+
+
 def atomic_json(path,data):
+    """Grava JSON de forma atomica, tolerando bloqueio transitorio do Windows.
+
+    O ``os.replace`` falha com WinError 5 (Acesso negado) quando QUALQUER
+    processo mantem um handle no destino por uma fracao de segundo: antivirus,
+    indexador de busca, Explorer ou um leitor. Sem repeticao, uma unica falha
+    dessas derruba uma campanha de horas na gravacao de um metadado. A troca
+    continua atomica; apenas e reexecutada.
+    """
     tmp=path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data,indent=2,ensure_ascii=False),encoding="utf-8")
-    tmp.replace(path)
+    delay=ATOMIC_REPLACE_BACKOFF
+    for attempt in range(1,ATOMIC_REPLACE_ATTEMPTS+1):
+        try:
+            tmp.replace(path)
+            if attempt>1:
+                LOG.warning("ATOMIC JSON | %s gravado na tentativa %d",path.name,attempt)
+            return
+        except OSError as exc:
+            if attempt>=ATOMIC_REPLACE_ATTEMPTS:
+                raise OSError(
+                    f"ATOMIC_JSON_REPLACE_FAILED after {attempt} attempts: {path}: {exc}"
+                ) from exc
+            LOG.warning("ATOMIC JSON | %s bloqueado (%s); nova tentativa em %.1fs",
+                        path.name,type(exc).__name__,delay)
+            time.sleep(delay)
+            delay*=2
 
 def source_paths(cfg):
     return {k:(ROOT/str(cfg["files"][k])).resolve()
@@ -13657,9 +13696,54 @@ def create_run(cfg,args):
     return run,state,isolated
 
 def protected_originals(state):
+    """Fontes canonicas alteradas desde o inicio do sublote (compara SHA-256)."""
+    started=time.monotonic()
     originals=json.loads(Path(state["originals"]).read_text(encoding="utf-8"))
-    return [k for k,v in originals.items()
-            if not Path(v["path"]).is_file() or digest(Path(v["path"]))!=v["sha256"]]
+    altered=[k for k,v in originals.items()
+             if not Path(v["path"]).is_file() or digest(Path(v["path"]))!=v["sha256"]]
+    LOG.info("PERF | protected_originals %d fonte(s)=%.1fs",
+             len(originals),time.monotonic()-started)
+    return altered
+
+STAGE_PROGRESS_SECONDS = 30      # intervalo entre linhas de progresso no console
+STAGE_IDLE_BEATS = 10            # batimentos sem novidade antes de avisar
+_STAGE_PROGRESS_RX = re.compile(r"\b\d+\s*/\s*\d+\b")
+
+
+def _stage_progress_line(log_path: Path, tail_bytes: int = 8192) -> str:
+    """Ultima linha de progresso ("n/N") do log da etapa. '' se nao houver.
+
+    Le so o fim do arquivo: o log de um sublote chega a dezenas de MB.
+    """
+    try:
+        with log_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            start = max(0, fh.tell() - tail_bytes)
+            fh.seek(start)
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in reversed(chunk.splitlines()):
+        line = line.strip()
+        if _STAGE_PROGRESS_RX.search(line):
+            return line[-160:]
+    return ""
+
+
+def _print_stage_progress(log_path: Path, label: str, last: str, idle: int):
+    """Imprime progresso novo, ou avisa silencio prolongado. Nunca levanta."""
+    line = _stage_progress_line(log_path)
+    if line and line != last:
+        print(f"[NIGHT] {label} | {line}", flush=True)
+        return line, 0
+    idle += 1
+    if idle >= STAGE_IDLE_BEATS:
+        minutes = (idle * STAGE_PROGRESS_SECONDS) // 60
+        print(f"[NIGHT] {label} | sem linha nova ha ~{minutes} min "
+              f"(processo vivo; log: {log_path.name})", flush=True)
+        return last, 0
+    return last, idle
+
 
 def run_stage(run,state,label,cmd,timeout):
     item=state["stages"].setdefault(label,{"attempts":0})
@@ -13671,7 +13755,10 @@ def run_stage(run,state,label,cmd,timeout):
     item["log"]=name
     env=dict(os.environ)
     env.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",
-               HF_DATASETS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1")
+               HF_DATASETS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",
+               # Sem buffer o log fica legivel em tempo real, e o operador
+               # acompanha o progresso enquanto a etapa roda.
+               PYTHONUNBUFFERED="1")
     # Block Serper in the worker AND suppress repopulation by load_env_file.
     # All Serper keys (primary and numbered variants) are overridden to empty.
     if label=="collection":
@@ -13682,10 +13769,23 @@ def run_stage(run,state,label,cmd,timeout):
         with (run/name).open("w",encoding="utf-8") as log:
             with subprocess.Popen(cmd,cwd=ROOT,env=env,stdin=subprocess.DEVNULL,
                                   stdout=log,stderr=subprocess.STDOUT) as proc:
-                try:ret=proc.wait(timeout=timeout*60)
-                except subprocess.TimeoutExpired:
-                    proc.kill();proc.wait()
-                    item["status"]="TIMEOUT";ret=None
+                # Espera em fatias para mostrar progresso no console. O PRAZO
+                # TOTAL continua sendo timeout*60: ao estourar, a etapa e morta
+                # exatamente como antes. O log segue sendo a fonte completa.
+                deadline=time.monotonic()+timeout*60
+                last_line,idle_beats,ret="",0,None
+                while True:
+                    left=deadline-time.monotonic()
+                    if left<=0:
+                        proc.kill();proc.wait()
+                        item["status"]="TIMEOUT";ret=None
+                        break
+                    try:
+                        ret=proc.wait(timeout=min(STAGE_PROGRESS_SECONDS,left))
+                        break
+                    except subprocess.TimeoutExpired:
+                        last_line,idle_beats=_print_stage_progress(
+                            run/name,label,last_line,idle_beats)
                 item["status"]="PASS" if ret==0 else ("TIMEOUT" if ret is None else "FAIL")
                 item["exit_code"]=ret
     except Exception as exc:
@@ -14018,8 +14118,16 @@ def overnight_run_one(args, cfg, on_run_created=None):
             "collection","classification"))
         state["production_approved"]=False
         state["mass_approval"]="BLOCKED_PENDING_QUALITY_AUDIT_AND_REAL_RESUME"
-        atomic_json(run/"run_report.json",state)
-        print(f"Report: {run/'run_report.json'}",flush=True)
+        # Metadado NUNCA descarta trabalho pago: coleta e classificacao ja estao
+        # no snapshot e no livro de reservas. Se a gravacao do relatorio falhar,
+        # registre e siga; a campanha continua promovivel por retomada.
+        try:
+            atomic_json(run/"run_report.json",state)
+        except OSError as exc:
+            LOG.error("RUN REPORT NAO GRAVADO | %s | etapas concluidas preservadas "
+                      "(retome a campanha para promover)",exc)
+        else:
+            print(f"Report: {run/'run_report.json'}",flush=True)
 
 
 
@@ -15354,9 +15462,16 @@ def _prepare_central_state(cfg, rules, auto_promote: bool) -> int:
     if auto_promote:
         overnight_promote_pending_auto(cfg, rules)
     with exclusive_campaign_lock():
+        started = time.monotonic()
+        print("VERIFICACAO CENTRAL | conferindo classificacoes ja gravadas "
+              "(pode levar minutos; nenhuma chamada paga)", flush=True)
         report = audit_committed_classifications(cfg, commit=False)
+        LOG.info("PERF | audit_committed_classifications=%.1fs", time.monotonic() - started)
         if report["status"] == "RESTORATION_REQUIRED":
+            started = time.monotonic()
             report = audit_committed_classifications(cfg, commit=True)
+            LOG.info("PERF | audit_committed_classifications(restore)=%.1fs",
+                     time.monotonic() - started)
         if report["status"] not in {"ALIGNED", "RESTORED_AND_AUDITED"}:
             LOG.error("CENTRALIZED_CLASSIFICATIONS_NOT_ALIGNED: %s; zero chamadas pagas",
                       json.dumps(report, ensure_ascii=False))
@@ -15375,8 +15490,15 @@ def _night_incomplete_campaigns():
         if (not status_ok and state.get("status") == "BLOCKED" and state.get("active_run")):
             active = Path(state["active_run"])
             try:
+                stages = (read_json(active / "run_report.json").get("stages") or {})
                 status_ok = _classification_failed_before_llm(
-                    active, (read_json(active / "run_report.json").get("stages") or {}).get("classification", {}))
+                    active, stages.get("classification", {}))
+                # Coleta e classificacao concluidas: so a pos-etapa (relatorio,
+                # auditoria) falhou. Retomar nao emite Search nem JEV e e a
+                # UNICA via de levar a campanha a COMPLETE para ser promovida.
+                if not status_ok:
+                    status_ok = all(stages.get(k, {}).get("status") == "PASS"
+                                    for k in ("collection", "classification"))
             except (OSError, ValueError):
                 status_ok = False
         if (status_ok
