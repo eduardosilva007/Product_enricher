@@ -14636,7 +14636,7 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
             by_key.setdefault(business_key(*pair), set()).add(pair)
         for key, pair in pairs.items():
             pair = tuple(map(safe, pair))
-            if key != business_key(*pair) or len(exact.get(pair, [])) > 1:
+            if key != business_key(*pair):
                 raise RuntimeError("CENTRALIZE_INVALID_EXACT_IDENTITY:" + key)
             if not exact.get(pair) and any(p != pair for p in by_key.get(key, ())):
                 raise RuntimeError("CENTRALIZE_NORMALIZED_ALIAS_COLLISION:" + key)
@@ -14652,23 +14652,31 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
         tally = {"classified": 0, "review_unresolved": 0,
                  "no_target_evidence": 0, "other_without_output": 0,
                  "protected_unchanged": 0}
+        status_col = find_col(before, ["Status"], required=False)
         for key, pair in pairs.items():
             pair = tuple(map(safe, pair))
             matches = exact.get(pair, [])
+            # A Base de Produtos pode trazer o MESMO par em mais de uma linha, e
+            # a Base Final espelha todas (o PROCV precisa achar cada item). Uma
+            # proposta vale para todas as linhas daquele par; a protecao e
+            # avaliada linha por linha, nunca em bloco.
+            writable = [pos for pos, row in matches
+                        if not (_row_bi_locked(row, before)
+                                or _baseline_row_accepted(row, before)
+                                or (status_col and _is_manual_status(row.get(status_col))))]
+            counts["existing_accepted_unchanged"] += len(matches) - len(writable)
             if matches:
-                pos, row = matches[0]
-                status_col = find_col(before, ["Status"], required=False)
-                if (_row_bi_locked(row, before) or _baseline_row_accepted(row, before)
-                        or (status_col and _is_manual_status(row.get(status_col)))):
-                    counts["existing_accepted_unchanged"] += 1
+                if not writable:
                     tally["protected_unchanged"] += 1
                     continue
-                counts["updated_pending"] += 1
+                positions = list(writable)
+                counts["updated_pending"] += len(positions)
             else:
                 pos = sheet.max_row + 1
                 sheet.cell(pos, headers[bc], pair[0])
                 sheet.cell(pos, headers[mc], pair[1])
                 counts["new"] += 1
+                positions = [pos]
             payload = cache.get(key) or {}
             coll = payload.get("_collection") if isinstance(payload.get("_collection"), dict) else {}
             sources = list(coll.get("curated_results") or []) + list(payload.get("results") or [])
@@ -14743,14 +14751,15 @@ def _night_stage_output_only_canonical(originals, staged, pairs, raw_items, reco
                 # accepted baseline until explicit B.I review.
                 updates["Review Required"] = "SIM"
                 updates["Auto Eligible"] = "NÃO"
-            for column, val in updates.items():
-                if column != "Revisão B.I":
-                    # Worksheet.cell(value=None) leaves an existing cell intact.
-                    # Explicit assignment clears stale unapproved taxonomy.
-                    sheet.cell(pos, headers[column]).value = (
-                        _excel_export_safe_value(val) if isinstance(val, str) else val)
-            if not matches:
-                sheet.cell(pos, headers["Revisão B.I"], None)
+            for pos in positions:
+                for column, val in updates.items():
+                    if column != "Revisão B.I":
+                        # Worksheet.cell(value=None) leaves an existing cell intact.
+                        # Explicit assignment clears stale unapproved taxonomy.
+                        sheet.cell(pos, headers[column]).value = (
+                            _excel_export_safe_value(val) if isinstance(val, str) else val)
+                if not matches:
+                    sheet.cell(pos, headers["Revisão B.I"], None)
         result["yield"] = dict(tally)
         book.save(staged[name])
         book.close()
