@@ -198,8 +198,8 @@ class ScaleBlocksAndResumeTests(unittest.TestCase):
              patch.object(pp, "_night_incomplete_campaigns", return_value=[]):
             args = pp.interactive_menu(ROOT)
         self.assertEqual(args.search_budget, 1000)
-        self.assertEqual(args.llm_budget, 1500)
-        self.assertEqual(args.token_budget, 3_000_000)
+        self.assertEqual(args.llm_budget, 1000 * pp.JEV_CALLS_PER_SKU)
+        self.assertEqual(args.token_budget, 1000 * pp.JEV_TOKENS_PER_SKU)
         self.assertEqual(args.timeout_minutes, 1440)
         self.assertEqual(args.campaign_total, 13010)
 
@@ -221,7 +221,8 @@ class ScaleBlocksAndResumeTests(unittest.TestCase):
             self.assertEqual(pp._run_menu_campaign_blocks(args, {}, object()), 0)
         self.assertEqual(order, ["campaign", "promote"] * 3)
         self.assertEqual([t[0] for t in totals], [2000, 2000, 500])
-        self.assertEqual(totals[0][1:], (3000, 6000000))
+        self.assertEqual(totals[0][1:], (2000 * pp.JEV_CALLS_PER_SKU,
+                                         2000 * pp.JEV_TOKENS_PER_SKU))
 
     def test_failed_block_stops_without_promoting_or_starting_next(self):
         import types
@@ -251,7 +252,8 @@ class ScaleBlocksAndResumeTests(unittest.TestCase):
     def test_menu_offers_resume_of_interrupted_campaign_with_same_authorizations(self):
         state = {"audited_products": 1000,
                  "limits": {"target": 2000, "search_per_sublot": 1000,
-                            "jev_limit": 3000, "token_limit": 6000000},
+                            "jev_limit": 2000 * pp.JEV_CALLS_PER_SKU,
+                            "token_limit": 2000 * pp.JEV_TOKENS_PER_SKU},
                  "night_include_raw_missing": True, "night_allow_previous_errors": True,
                  "serper_rescue": True}
         with patch.object(pp, "_night_incomplete_campaigns",
@@ -262,7 +264,8 @@ class ScaleBlocksAndResumeTests(unittest.TestCase):
         self.assertTrue(args.campaign_resume_dir.endswith("abc"))
         self.assertEqual((args.campaign_total, args.search_budget,
                           args.campaign_jev_budget, args.campaign_token_budget),
-                         (2000, 1000, 3000, 6000000))
+                         (2000, 1000, 2000 * pp.JEV_CALLS_PER_SKU,
+                          2000 * pp.JEV_TOKENS_PER_SKU))
         self.assertTrue(args.night_allow_previous_errors and args.night_include_raw_missing
                         and args.allow_prior_serper_quota_error)
 

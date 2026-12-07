@@ -533,7 +533,7 @@ class RawEmptyNightTests(unittest.TestCase):
                 self.assertEqual(len(processed),2)
                 promote.assert_not_called()  # never auto-promote; explicit review first
 
-    def test_master_resumption_after_jev_started_never_retries_http(self):
+    def test_master_resumption_after_jev_started_never_retries_collection(self):
         import pipeline_produtos as master
         from unittest.mock import patch
         from types import SimpleNamespace
@@ -564,13 +564,22 @@ class RawEmptyNightTests(unittest.TestCase):
                     "inventory_output":str(run/"inventory.xlsx")
                 }}),encoding="utf-8")
             (run/"original_sources.json").write_text("{}",encoding="utf-8")
+            # A classificacao PODE ser retomada (JEV custa centavos e o que ja
+            # foi classificado volta do cache). O que NUNCA se repete e a coleta
+            # paga: ela esta PASS e tem de ser pulada.
             with patch.object(master,"OUT",root),patch.object(master,"gate"),\
                  patch.object(master,"protected_originals",return_value=[]),\
-                 patch.object(master,"run_stage") as run_stage:
-                with self.assertRaisesRegex(
-                        RuntimeError,"JEV_INCOMPLETE_REQUIRES_AUDIT"):
-                    master.overnight_run_one(args,{})
-                run_stage.assert_not_called()
+                 patch.object(master,"outcome_audit",return_value=True),\
+                 patch.object(master,"run_stage",return_value=True) as run_stage:
+                self.assertEqual(master.overnight_run_one(args,{}),0)
+            etapas=[c.args[2] for c in run_stage.call_args_list]
+            self.assertEqual(etapas,["classification"])
+            self.assertNotIn("collection",etapas)
+            report=json.loads((run/"run_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["stages"]["collection"]["status"],"PASS")
+            self.assertEqual(report["stages"]["collection"]["attempts"],1)
+            preservada=[k for k in report["stages"] if k.startswith("classification_")]
+            self.assertEqual(preservada,["classification_resumed_with_spend_1"])
 
     def test_master_campaign_resume_reuses_reserved_budget(self):
         import pipeline_produtos as master

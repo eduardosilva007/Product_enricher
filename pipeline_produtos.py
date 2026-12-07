@@ -7817,6 +7817,14 @@ def _file_signature(path: Path) -> tuple:
 
 
 SUBLOT_SEARCH_MAX = 1000      # Search requests per sublot (one Tavily account budget)
+# Tavily e o recurso escasso (cota rigida, 1 busca por SKU). JEV nao e: o preco
+# publicado e US$ 0,042 por milhao de tokens de entrada, saida gratuita, e um
+# lote de 1000 SKUs medido consumiu ~430 chamadas e ~600 mil tokens (~US$ 0,03).
+# Por isso o teto por SKU fica no maximo que o gate permite: sobrar custa
+# centavos, faltar no meio da madrugada custa uma manha de recuperacao.
+JEV_CALLS_PER_SKU = 2         # gate permite ate SUBLOT_SEARCH_MAX*2 por sublote
+JEV_TOKENS_PER_SKU = 4000     # gate permite ate SUBLOT_SEARCH_MAX*4000
+MAX_CLASSIFICATION_RESUMES = 5  # barra laco infinito, nao o custo
 MENU_PROMOTION_BLOCK = 2000   # SKUs per campaign block; each block is written to the Final
 _BASELINE_KEYS_MEMO: Dict[tuple, Tuple[set, set, set]] = {}
 _SQLITE_QUICK_CHECK_OK: set = set()
@@ -11923,8 +11931,8 @@ def interactive_menu(base: Path) -> argparse.Namespace:
         # Operational batching and quota caps are internal implementation details.
         # A single explicit confirmation shows the maximum authorized envelope.
         lote = min(SUBLOT_SEARCH_MAX, quantidade)
-        jev_total = (quantidade * 3 + 1) // 2
-        token_total = quantidade * 3000
+        jev_total = quantidade * JEV_CALLS_PER_SKU
+        token_total = quantidade * JEV_TOKENS_PER_SKU
         print(
             f"\nCONFIRMACAO: {quantidade} produtos | "
             f"limites maximos: {quantidade} consultas Tavily, "
@@ -11938,8 +11946,8 @@ def interactive_menu(base: Path) -> argparse.Namespace:
             "--mode", "overnight", "--execute-live", "--yes",
             "--tavily-pool", "--campaign-total", str(quantidade),
             "--search-budget", str(lote),
-            "--llm-budget", str(lote * 3 // 2),
-            "--token-budget", str(lote * 3000),
+            "--llm-budget", str(lote * JEV_CALLS_PER_SKU),
+            "--token-budget", str(lote * JEV_TOKENS_PER_SKU),
             "--timeout-minutes", "1440",
             "--campaign-jev-budget", str(jev_total),
             "--campaign-token-budget", str(token_total),
@@ -13726,7 +13734,8 @@ def _stage_progress_line(log_path: Path, tail_bytes: int = 8192) -> str:
     for line in reversed(chunk.splitlines()):
         line = line.strip()
         if _STAGE_PROGRESS_RX.search(line):
-            return line[-160:]
+            # O contador "n/N" fica no COMECO da linha; cortar pelo fim o esconde.
+            return line[:170]
     return ""
 
 
@@ -14120,24 +14129,42 @@ def overnight_run_one(args, cfg, on_run_created=None):
         # failure remains in recovery metadata. Salvage the durable partial
         # workbook ONLY after independent audit; never invoke JEV again.
         previous_classification = stages.get("classification", {})
-        before_llm = (args.resume_dir
-                      and _classification_failed_before_llm(run, previous_classification))
-        crashed_clean = (args.resume_dir and not before_llm
-                         and _classification_crashed_without_llm_calls(
-                             run, previous_classification, isolated))
-        if before_llm or crashed_clean:
-            reason = "failed_before_llm" if before_llm else "crashed_without_llm"
+        attempts_done = int(previous_classification.get("attempts", 0) or 0)
+        if args.resume_dir and attempts_done > 0:
+            if _classification_failed_before_llm(run, previous_classification):
+                reason = "failed_before_llm"
+            elif _classification_crashed_without_llm_calls(
+                    run, previous_classification, isolated):
+                reason = "crashed_without_llm"
+            else:
+                # Houve gasto JEV. Retomar e barato (ver JEV_TOKENS_PER_SKU) e as
+                # respostas ja obtidas voltam do cache sem nova chamada; deixar o
+                # sublote preso custa muito mais. O teto abaixo existe apenas
+                # contra laco, nao contra custo.
+                reason = "resumed_with_spend"
+                earlier = sum(1 for k in stages
+                              if k.startswith("classification_resumed_with_spend"))
+                if earlier >= MAX_CLASSIFICATION_RESUMES:
+                    raise RuntimeError(
+                        f"JEV_CLASSIFICATION_RESUME_LIMIT: {earlier} retomadas ja "
+                        "feitas neste sublote; investigue antes de insistir.")
+            done = sum(1 for k in stages if k.startswith(f"classification_{reason}"))
             old_log = run / (safe(previous_classification.get("log"))
                              or "classification_01.log")
-            kept = run / f"classification_01.{reason}.log"
+            kept = run / f"classification_01.{reason}_{done + 1}.log"
             if old_log.is_file():
                 shutil.move(str(old_log), str(kept))
-            stages[f"classification_{reason}"] = dict(previous_classification,
-                                                      preserved_log=kept.name)
+            stages[f"classification_{reason}_{done + 1}"] = dict(
+                previous_classification, preserved_log=kept.name,
+                persisted_llm_calls=_persisted_llm_calls_since(
+                    Path(safe((isolated.get("files") or {}).get("classification_db"))
+                         or "nao-existe"),
+                    previous_classification.get("started_at")))
             stages["classification"] = {"attempts": 0}
             atomic_json(run / "run_report.json", state)
-            LOG.warning("CLASSIFICATION RE-RUN | %s | nenhuma chamada JEV persistida "
-                        "(log preservado: %s); a coleta NAO e repetida", reason, kept.name)
+            LOG.warning("CLASSIFICATION RE-RUN | %s | tentativa %d preservada em %s; "
+                        "a coleta NAO e repetida e o que ja foi classificado vem do cache",
+                        reason, attempts_done, kept.name)
             previous_classification = stages["classification"]
         if (args.resume_dir and isolated.get("_nightly_output_only")
                 and previous_classification.get("status") == "FAIL"
@@ -14168,9 +14195,11 @@ def overnight_run_one(args, cfg, on_run_created=None):
                 )
         if stages.get("classification",{}).get("status")!="PASS":
             if stages.get("classification",{}).get("attempts",0)>0:
+                # Só chega aqui sem passar pela retomada acima, isto e, sem
+                # --resume-dir: um run novo nunca tem tentativa anterior.
                 raise RuntimeError(
-                    "JEV_INCOMPLETE_REQUIRES_AUDIT: automatic classification resume disabled; "
-                    "per-run HTTP/token limits do not guarantee cumulative limits across restarts."
+                    "JEV_INCOMPLETE_WITHOUT_RESUME_DIR: tentativa anterior neste run "
+                    "sem retomada explicita; use --resume-dir/--campaign-resume-dir."
                 )
             success=run_stage(run,state,"classification",base+[
                 "--mode","classify","--llm-provider","jev",
@@ -15577,8 +15606,10 @@ def _night_incomplete_campaigns():
                 # auditoria) falhou. Retomar nao emite Search nem JEV e e a
                 # UNICA via de levar a campanha a COMPLETE para ser promovida.
                 if not status_ok:
-                    status_ok = all(stages.get(k, {}).get("status") == "PASS"
-                                    for k in ("collection", "classification"))
+                    # Coleta paga concluida: retomar e a UNICA via de levar a
+                    # campanha a COMPLETE e poder promover. A classificacao pode
+                    # ser retomada (ver retomada em overnight_run_one).
+                    status_ok = stages.get("collection", {}).get("status") == "PASS"
             except (OSError, ValueError):
                 status_ok = False
         if (status_ok
@@ -15626,8 +15657,8 @@ def _run_menu_campaign_blocks(args, cfg, rules) -> int:
         this = min(MENU_PROMOTION_BLOCK, total - done)
         sub = copy.copy(args)
         sub.campaign_total = this
-        sub.campaign_jev_budget = (this * 3 + 1) // 2
-        sub.campaign_token_budget = this * 3000
+        sub.campaign_jev_budget = this * JEV_CALLS_PER_SKU
+        sub.campaign_token_budget = this * JEV_TOKENS_PER_SKU
         print(f"\nBLOCO {done + 1}-{done + this} de {total}")
         with exclusive_campaign_lock():
             rc = overnight_campaign(sub, cfg, rules=rules)

@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pipeline_produtos as core
 from pipeline_produtos import DurableRouter, configured_slots, build_parser
 
 
@@ -79,10 +80,12 @@ class TavilyAuthorizedPoolTests(unittest.TestCase):
         self.assertTrue(args.tavily_pool)
         self.assertEqual(args.campaign_total, 50)
         self.assertEqual(args.search_budget, 50)
-        self.assertEqual(args.llm_budget, 75)
-        self.assertEqual(args.token_budget, 150000)
-        self.assertEqual(args.campaign_jev_budget, 75)
-        self.assertEqual(args.campaign_token_budget, 150000)
+        self.assertEqual(args.llm_budget, 50 * core.JEV_CALLS_PER_SKU)
+        # JEV_CALLS_PER_SKU=2 e JEV_TOKENS_PER_SKU=4000: teto generoso porque o
+        # preco e US$ 0,042 por milhao de tokens; faltar custa a madrugada.
+        self.assertEqual(args.token_budget, 50 * core.JEV_TOKENS_PER_SKU)
+        self.assertEqual(args.campaign_jev_budget, 50 * core.JEV_CALLS_PER_SKU)
+        self.assertEqual(args.campaign_token_budget, 50 * core.JEV_TOKENS_PER_SKU)
         self.assertTrue(args.campaign_review_before_promotion)
         self.assertTrue(args.night_output_only)
         self.assertTrue(args.night_include_raw_missing)
@@ -108,8 +111,8 @@ class TavilyAuthorizedPoolTests(unittest.TestCase):
             args = interactive_menu(Path("."))
         self.assertEqual(args.campaign_total, 500)
         self.assertEqual(args.search_budget, 500)
-        self.assertEqual(args.campaign_jev_budget, 750)
-        self.assertEqual(args.campaign_token_budget, 1500000)
+        self.assertEqual(args.campaign_jev_budget, 500 * core.JEV_CALLS_PER_SKU)
+        self.assertEqual(args.campaign_token_budget, 500 * core.JEV_TOKENS_PER_SKU)
         self.assertTrue(args.night_include_raw_missing)
 
     def test_missing_raw_only_selected_when_explicitly_enabled(self):

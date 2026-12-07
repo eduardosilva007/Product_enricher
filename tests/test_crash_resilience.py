@@ -115,12 +115,16 @@ class BlockedCampaignIsResumableTests(unittest.TestCase):
         found = core._night_incomplete_campaigns()
         self.assertEqual(len(found), 1, "sem isso a campanha fica presa e nao promove")
 
-    def test_blocked_com_classificacao_incompleta_nao_e_oferecida(self):
-        """Falha real de classificacao continua exigindo revisao humana."""
+    def test_blocked_com_classificacao_falha_tambem_e_oferecida(self):
+        """Coleta paga concluida: retomar e a unica via de chegar a COMPLETE.
+
+        A classificacao pode ser retomada (JEV custa centavos), entao travar a
+        campanha aqui so impediria a promocao do que ja foi pago.
+        """
         self._campaign("BLOCKED", {"collection": {"status": "PASS"},
                                    "classification": {"status": "FAIL", "attempts": 1,
                                                       "exit_code": 2}})
-        self.assertEqual(core._night_incomplete_campaigns(), [])
+        self.assertEqual(len(core._night_incomplete_campaigns()), 1)
 
     def test_blocked_sem_coleta_nao_e_oferecida(self):
         self._campaign("BLOCKED", {"collection": {"status": "FAIL"}})
@@ -362,6 +366,133 @@ class CrashedClassificationResumeTests(unittest.TestCase):
         import inspect
         src = inspect.getsource(core.overnight_run_one)
         self.assertIn("_classification_crashed_without_llm_calls", src)
-        self.assertIn('reason = "failed_before_llm" if before_llm else "crashed_without_llm"', src)
+        self.assertIn('reason = "failed_before_llm"', src)
+        self.assertIn('reason = "crashed_without_llm"', src)
+        self.assertIn('reason = "resumed_with_spend"', src)
         self.assertIn('stages["classification"] = {"attempts": 0}', src)
-        self.assertIn("classification_01.{reason}.log", src)
+        self.assertIn('classification_01.{reason}_{done + 1}.log', src)
+        self.assertIn("MAX_CLASSIFICATION_RESUMES", src)
+
+
+class ResumeWithSpendTests(unittest.TestCase):
+    """Retomada apos gasto JEV: barata, limitada contra laco, auditada.
+
+    JEV custa US$ 0,042 por milhao de tokens de entrada, com saida gratuita. Um
+    lote de 1000 SKUs medido consumiu ~600 mil tokens, ou cerca de tres
+    centavos. Travar o sublote para proteger esse valor custou uma manha de
+    recuperacao manual em 07/12/2026 -- por isso a retomada e permitida e o
+    unico teto que resta existe contra laco infinito.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self._tmp.name) / "controlled_night"
+        self.run = self.root / "interrompido"
+        self.run.mkdir(parents=True)
+        (self.run / "original_sources.json").write_text("{}", encoding="utf-8")
+        (self.run / "isolated_config.json").write_text(json.dumps({"files": {
+            "input": str(self.run / "cohort.xlsx"), "cache": str(self.run / "c.sqlite"),
+            "master": str(self.run / "m.xlsx"), "final": str(self.run / "f.xlsx"),
+            "classification_db": str(self.run / "db.sqlite"),
+            "output": str(self.run / "out.xlsx"),
+            "inventory_output": str(self.run / "inv.xlsx")}}), encoding="utf-8")
+        self.addCleanup(self._tmp.cleanup)
+
+    def _report(self, stages):
+        (self.run / "run_report.json").write_text(json.dumps({
+            "budget": {"search": 5, "jev_calls": 15, "tokens": 30000},
+            "cohort_count": 5, "prior_serper_quota_error_rescue_authorized": True,
+            "originals": str(self.run / "original_sources.json"),
+            "stages": stages}), encoding="utf-8")
+
+    def _args(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(execute_live=True, resume_dir=str(self.run),
+                               search_budget=5, llm_budget=15, token_budget=30000,
+                               timeout_minutes=120,
+                               allow_prior_serper_quota_error=True)
+
+    def _run_once(self):
+        from unittest.mock import patch
+        with patch.object(core, "OUT", self.root), patch.object(core, "gate"), \
+                patch.object(core, "protected_originals", return_value=[]), \
+                patch.object(core, "outcome_audit", return_value=True), \
+                patch.object(core, "run_stage", return_value=True) as run_stage:
+            rc = core.overnight_run_one(self._args(), {})
+        etapas = [c.args[2] for c in run_stage.call_args_list]
+        report = json.loads((self.run / "run_report.json").read_text(encoding="utf-8"))
+        return rc, etapas, report
+
+    def test_retomada_com_gasto_reexecuta_apenas_a_classificacao(self):
+        self._report({"collection": {"status": "PASS", "attempts": 1},
+                      "classification": {"status": "TIMEOUT", "attempts": 1,
+                                         "log": "classification_01.log",
+                                         "started_at": "2026-12-04T19:45:36+00:00"}})
+        rc, etapas, report = self._run_once()
+        self.assertEqual(rc, 0)
+        self.assertEqual(etapas, ["classification"])
+        self.assertIn("classification_resumed_with_spend_1", report["stages"])
+        self.assertEqual(report["stages"]["collection"]["attempts"], 1)
+
+    def test_tentativa_anterior_fica_registrada_para_auditoria(self):
+        self._report({"collection": {"status": "PASS", "attempts": 1},
+                      "classification": {"status": "TIMEOUT", "attempts": 1,
+                                         "log": "classification_01.log",
+                                         "started_at": "2026-12-04T19:45:36+00:00"}})
+        _, _, report = self._run_once()
+        guardada = report["stages"]["classification_resumed_with_spend_1"]
+        self.assertEqual(guardada["status"], "TIMEOUT")
+        self.assertIn("persisted_llm_calls", guardada)
+        self.assertIn("preserved_log", guardada)
+
+    def test_teto_de_retomadas_barra_laco(self):
+        stages = {"collection": {"status": "PASS", "attempts": 1},
+                  "classification": {"status": "TIMEOUT", "attempts": 1,
+                                     "log": "classification_01.log",
+                                     "started_at": "2026-12-04T19:45:36+00:00"}}
+        for n in range(1, core.MAX_CLASSIFICATION_RESUMES + 1):
+            stages[f"classification_resumed_with_spend_{n}"] = {"status": "TIMEOUT"}
+        self._report(stages)
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_once()
+        self.assertIn("JEV_CLASSIFICATION_RESUME_LIMIT", str(ctx.exception))
+
+    def test_barreira_sem_resume_dir_permanece_como_defesa(self):
+        """Run novo passa por create_run e nunca tem tentativa anterior.
+
+        O caminho e inalcancavel na pratica, por isso a verificacao e no
+        codigo: a barreira fica como defesa contra estado incoerente, em vez
+        de ser removida junto com a politica antiga.
+        """
+        import inspect
+        src = inspect.getsource(core.overnight_run_one)
+        self.assertIn("JEV_INCOMPLETE_WITHOUT_RESUME_DIR", src)
+        self.assertIn('if args.resume_dir and attempts_done > 0:', src)
+
+
+class BudgetSizingTests(unittest.TestCase):
+    """O teto JEV e generoso de proposito; o do Tavily segue rigido."""
+
+    def test_constantes_cabem_no_gate(self):
+        self.assertLessEqual(core.SUBLOT_SEARCH_MAX * core.JEV_CALLS_PER_SKU,
+                             core.SUBLOT_SEARCH_MAX * 2)
+        self.assertLessEqual(core.SUBLOT_SEARCH_MAX * core.JEV_TOKENS_PER_SKU,
+                             core.SUBLOT_SEARCH_MAX * 4000)
+
+    def test_teto_tem_folga_sobre_o_consumo_medido(self):
+        """Medido em 1000 SKUs: ~430 chamadas e ~600 mil tokens."""
+        self.assertGreaterEqual(1000 * core.JEV_CALLS_PER_SKU, 430 * 3)
+        self.assertGreaterEqual(1000 * core.JEV_TOKENS_PER_SKU, 600_000 * 3)
+
+    def test_custo_do_teto_cheio_continua_irrelevante(self):
+        """US$ 0,042 por milhao de tokens de entrada (saida gratuita)."""
+        custo = 13_000 * core.JEV_TOKENS_PER_SKU / 1_000_000 * 0.042
+        self.assertLess(custo, 5.0, f"US$ {custo:.2f} por 13 mil SKUs")
+
+    def test_busca_paga_segue_limitada_a_uma_por_sku(self):
+        cfg = core.read_json(core.ROOT / "pipeline_config.json")
+        limites = cfg["collection"]["hard_limits"]
+        self.assertEqual(limites["max_requests_per_product"], 1)
+        for proibido in ("allow_automatic_retry", "allow_secondary_search",
+                         "allow_provider_failover", "allow_extract"):
+            self.assertFalse(limites.get(proibido), proibido)

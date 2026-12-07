@@ -124,8 +124,13 @@ class OvernightNoEvidenceContinuityTests(unittest.TestCase):
         self.assertIn("if output_only and budget_pause:", code)
         self.assertIn("OFFLINE_BOUNDED_BUDGET_PARTIAL_AUDIT", code)
         self.assertIn('raise RuntimeError("RECOVERY_BATCH_PAUSED: " + paused_reason)', code)
-        self.assertIn('"JEV_INCOMPLETE_REQUIRES_AUDIT: automatic classification resume disabled;', code)
+        # A pausa por teto continua existindo; o que mudou e que uma tentativa
+        # anterior NAO bloqueia mais a retomada (JEV custa centavos; sublote
+        # preso custa a madrugada). Sem --resume-dir a barreira permanece.
+        self.assertIn('"JEV_INCOMPLETE_WITHOUT_RESUME_DIR: tentativa anterior neste run ', code)
         self.assertIn('if stages.get("classification",{}).get("attempts",0)>0:', code)
+        self.assertIn('reason = "resumed_with_spend"', code)
+        self.assertIn("MAX_CLASSIFICATION_RESUMES", code)
 
     def test_promotion_quarantines_identity_and_budget_pending(self):
         import ast
